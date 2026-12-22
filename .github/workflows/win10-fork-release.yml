@@ -1,0 +1,106 @@
+name: Win10 fork release
+
+# Keeps this fork's build up to date by itself. Once a day: takes the newest stable release of gelenmedya/rustyfiles, merges it into
+# this fork's main ON THE RUNNER, builds Windows x64, packs it as release.yml does and publishes it here, where the installed copies
+# of this fork look for updates (crates/rf-app/src/installer.rs, REPO).
+#
+# The merge is not pushed: GitHub does not let a workflow's own token push changes to workflow files, which upstream makes often.
+# A merge conflict fails the run (GitHub sends a mail) and nothing is published: bring main up to date by hand, then run it again.
+#
+# Nothing is built twice: a release's name holds the upstream tag and this fork's commit it was made from.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: win10-fork-release
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.c.outputs.upstream }}
+      source: ${{ steps.c.outputs.source }}
+      build: ${{ steps.c.outputs.build }}
+    steps:
+      - id: c
+        run: |
+          set -euo pipefail
+          up=$(gh api repos/gelenmedya/rustyfiles/releases/latest --jq .tag_name)
+          [[ "$up" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected tag: $up"; exit 1; }
+          source="$up + ${GITHUB_SHA::7}"
+          names=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json name --jq '.[].name')
+          build=true
+          if grep -qF "($source)" <<< "$names"; then build=false; fi
+          echo "$source: build=$build"
+          { echo "upstream=$up"; echo "source=$source"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    env:
+      UPSTREAM: ${{ needs.check.outputs.upstream }}
+      SOURCE: ${{ needs.check.outputs.source }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge the upstream release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch https://github.com/gelenmedya/rustyfiles "refs/tags/$UPSTREAM:refs/tags/upstream-$UPSTREAM"
+          git merge --no-edit "upstream-$UPSTREAM"
+      - name: Version
+        id: v
+        # 1.3.4 (or 1.3.4-beta.1) in run 7 becomes 1.3.4007: always newer than this fork's release before it, also when only the
+        # fork's own changes are new
+        run: |
+          IFS=. read -r major minor patch <<< "$(sed -n 's/^version = "\([0-9.]*\).*/\1/p' Cargo.toml | head -1)"
+          v="$major.$minor.$((patch * 1000 + GITHUB_RUN_NUMBER))"
+          echo "version $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: win10-fork
+      - name: Build
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Pack
+        shell: pwsh
+        # (vpk: the version of the velopack crate, and our launcher in place of its stub, both as in release.yml)
+        run: |
+          New-Item -ItemType Directory publish | Out-Null
+          $r = 'target/release'
+          Copy-Item "$r/rustyfiles.exe", "$r/directlook.exe", "$r/rustyfiles-shellguard.exe", "$r/rustyfiles-elevated.exe", "$r/rustyfiles_dialog.dll", LICENSE publish -ErrorAction Stop
+          dotnet tool install -g vpk --version 1.2.161
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          vpk pack -u rustyfiles -v ${{ steps.v.outputs.version }} -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "enzzoh, Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File ${{ github.workspace }}/scripts/vpk-sign.ps1 ${{ github.workspace }}/target/release/rustyfiles-launcher.exe {{file}}"
+          exit $LASTEXITCODE
+      - name: Publish
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        # (the tag does not start with "v": those start release.yml. A draft until the notes are in)
+        run: |
+          vpk upload github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "$GH_TOKEN" --releaseName "rustyfiles Win10 fork $VERSION ($SOURCE)" --tag "win10-$VERSION"
+          cat > notes.md <<EOF
+          Unofficial build of [rustyfiles](https://github.com/gelenmedya/rustyfiles) by Özer Güzel (MIT) with this fork's changes for Windows 10. Windows x64 only.
+
+          - Made from upstream [$UPSTREAM](https://github.com/gelenmedya/rustyfiles/releases/tag/$UPSTREAM) and this fork's [changes](https://github.com/gelenmedya/rustyfiles/compare/main...${GITHUB_REPOSITORY%/*}:$GITHUB_REF_NAME).
+          - Built automatically and not tried by hand. The files are not signed, so SmartScreen or an antivirus may warn.
+          - Please report problems with this build here, not to the original project.
+          EOF
+          gh release edit "win10-$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file notes.md --draft=false --latest
