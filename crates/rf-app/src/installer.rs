@@ -13,7 +13,7 @@ use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 // (this fork: its own releases, so that an update keeps its changes; .github/workflows/win10-fork-release.yml makes them)
-pub const REPO: &str = "https://github.com/enzzoh/rustyfilesforwin10";
+pub const REPO: &str = "https://github.com/enzzoh/rustyfiles-for-win-10";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
