@@ -713,6 +713,10 @@ fn reevaluate(mon: MonId, cx: &mut App) {
     if let Some(m) = me(cx).and_then(|h| h.mon_mut(mon)) {
         m.waker = waker;
     }
+    if motion && !look.thin {
+        // (it grows over the window that stands on the band, so it has to be above it)
+        host::raise_buried_islands(mon, cx);
+    }
     if motion {
         // (a view that is being updated right now must not be updated again: after the current effects)
         cx.defer(move |cx| {

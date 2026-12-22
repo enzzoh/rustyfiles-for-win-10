@@ -751,6 +751,13 @@ pub fn is_island_window(hwnd: isize, cx: &App) -> bool {
     cx.try_global::<Host>().is_some_and(|h| h.docks.iter().any(|d| d.placed.iter().any(|p| p.hwnd == hwnd)))
 }
 
+/// This dock's islands go back over the ordinary windows, if one of them can cover them (`island::raise_if_buried`).
+pub(super) fn raise_buried_islands(mon: MonId, cx: &App) {
+    let Some(dock) = cx.try_global::<Host>().and_then(|h| h.dock(mon)) else { return };
+    let hwnds: Vec<isize> = dock.placed.iter().map(|p| p.hwnd).collect();
+    on_message_loop(cx, move || hwnds.into_iter().for_each(island::raise_if_buried));
+}
+
 /// The middle island's view of the dock on this monitor.
 pub(super) fn middle_island_on(mon: MonId, cx: &App) -> Option<Entity<MiddleIsland>> {
     cx.try_global::<Host>()?.dock(mon)?.middle.clone()

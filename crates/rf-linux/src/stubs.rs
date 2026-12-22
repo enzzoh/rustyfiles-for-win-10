@@ -456,6 +456,7 @@ pub mod dock {
         pub fn make_popup(_hwnd: isize) -> anyhow::Result<()> { Ok(()) }
         pub fn place(_hwnd: isize, _r: Rect) -> bool { false }
         pub fn raise(_hwnd: isize) {}
+        pub fn raise_if_buried(_hwnd: isize) {}
         pub fn is_above(_above: isize, _below: isize) -> bool { false }
         pub fn set_visible(_hwnd: isize, _visible: bool) {}
         pub fn rect(_hwnd: isize) -> Option<Rect> { None }

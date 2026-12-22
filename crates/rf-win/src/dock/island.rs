@@ -275,6 +275,24 @@ pub fn raise(hwnd: isize) {
     }
 }
 
+/// Whether an ordinary (not always-on-top) window can cover the island: it lost its own always-on-top state, or the window in front
+/// stands over it all the same.
+fn is_buried(hwnd: isize, front: isize) -> bool {
+    use crate::window::is_topmost;
+    !is_topmost(hwnd) || (is_above(front, hwnd) && !is_topmost(front))
+}
+
+/// [`raise`], only for an island an ordinary window can cover. The islands are made topmost when they are placed or shown and nothing
+/// looked again. Reported on Windows 10 build 19044 with rustyfiles as the shell: the thin dock grew under the pointer BEHIND the
+/// maximised window. What takes the island down there is not known; the log line says when it happened and which of the two it was.
+/// Not a plain `raise`: what stands over the islands on purpose (the snip screen, the switcher) is topmost and stays there.
+pub fn raise_if_buried(hwnd: isize) {
+    if crate::window::exists(hwnd) && is_buried(hwnd, crate::window::foreground()) {
+        log::warn!("dock: island {hwnd:#x} was not above ordinary windows (topmost: {}), raised again", crate::window::is_topmost(hwnd));
+        raise(hwnd);
+    }
+}
+
 /// Whether `above` is higher in the z order than `below` (among the top-level windows). A read-only look, no message is sent: what a
 /// panel that covers an island asks before it puts the island back on top (the activation of a topmost window raises it over the other
 /// topmost windows, the islands included). `false` when either window is gone.
@@ -395,6 +413,29 @@ mod tests {
         unsafe { DestroyWindow(h) }.expect("destroyed");
         assert!(!is_frameless(key), "forgotten with the window");
         unsafe { SetThreadDpiAwarenessContext(before_dpi) };
+    }
+
+    #[test]
+    fn an_island_that_lost_its_place_on_top_gets_it_back() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        use windows::core::w;
+        // (hidden windows: they stand in the z order all the same, and nothing is seen on the screen)
+        let make = || unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 300, 200, 220, 60, None, None, None, None) }.expect("a hidden window");
+        let (island, app) = (make(), make());
+        let (key, front) = (island.0 as isize, app.0 as isize);
+        make_island(key).expect("the window exists");
+        assert!(!is_buried(key, front), "always on top, over an ordinary window");
+        crate::window::set_topmost(key, false).expect("changed");
+        assert!(is_buried(key, front), "an ordinary window now");
+        raise_if_buried(key);
+        assert!(crate::window::is_topmost(key) && is_above(key, front));
+        // another topmost window over it is there on purpose
+        crate::window::set_topmost(front, true).expect("changed");
+        assert!(is_above(front, key) && !is_buried(key, front));
+        unsafe {
+            DestroyWindow(island).expect("destroyed");
+            DestroyWindow(app).expect("destroyed");
+        }
     }
 
     #[test]
