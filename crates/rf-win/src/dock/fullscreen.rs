@@ -5,7 +5,7 @@
 //! taskbar hides itself; it keeps its title bar, or (a frameless Electron or Qt window) its sizing frame together with the maximised
 //! state. A game or a full-screen video has neither. Exceptions that keep `WS_CAPTION` bits in `GWL_STYLE` while presenting full
 //! screen: a UWP frame window fitting the monitor exactly, and a borderless `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`,
-//! e.g. SDL / Source 2 games in borderless full-screen mode).
+//! e.g. SDL / Source 2 games in borderless full-screen mode), or one that keeps that frame too and fits the monitor (Minecraft).
 
 use super::layout::Rect;
 use std::sync::RwLock;
@@ -72,6 +72,9 @@ pub struct Foreground {
     /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`): games in borderless full-screen mode (such as SDL / Source 2)
     /// may keep `WS_CAPTION` bits in `GWL_STYLE` while covering the monitor as a borderless popup.
     pub borderless_popup: bool,
+    /// A `WS_POPUP` window, whatever frame it has. Minecraft (Java, SDL) keeps `WS_CAPTION` AND `WS_THICKFRAME` in full screen and only
+    /// adds `WS_POPUP`: full screen when it also fits the monitor, with no frame hanging over the edges.
+    pub popup: bool,
     /// An `ApplicationFrameWindow`: the frame every UWP app lives in.
     pub uwp_frame: bool,
     /// A screen-capture program's overlay ([`is_capture_overlay`]).
@@ -200,7 +203,13 @@ pub fn is_fullscreen(fg: Option<&Foreground>, monitor: Rect) -> bool {
     }
     // a title bar means an ordinary window that happens to reach the edges - except a UWP app's frame fitting the monitor exactly,
     // or a borderless WS_POPUP without a sizing frame (e.g. SDL / Source 2 games keeping WS_CAPTION in borderless full-screen mode)
-    !fg.caption || (fg.uwp_frame && fg.rect == monitor) || fg.borderless_popup
+    !fg.caption || (fg.uwp_frame && fg.rect == monitor) || fg.borderless_popup || (fg.popup && fits(&fg.rect, &monitor))
+}
+
+/// Whether `r` is the monitor's rectangle, give or take 1 px an edge: a game adds one to stay out of exclusive full screen (Minecraft
+/// is 1921 wide on 1920), while a maximised window hangs over by its whole frame (8 px).
+fn fits(r: &Rect, monitor: &Rect) -> bool {
+    [r.left - monitor.left, r.top - monitor.top, r.right - monitor.right, r.bottom - monitor.bottom].iter().all(|d| d.abs() <= 1)
 }
 
 /// `WS_CAPTION` is `WS_BORDER | WS_DLGFRAME`: both bits make a title bar.
@@ -226,6 +235,11 @@ pub fn has_maximized_frame(style: u32) -> bool {
 /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`) (see [`Foreground::borderless_popup`]).
 pub fn is_borderless_popup(style: u32) -> bool {
     (style & WS_POPUP) != 0 && (style & WS_THICKFRAME) == 0
+}
+
+/// A `WS_POPUP` window (see [`Foreground::popup`]).
+pub fn is_popup(style: u32) -> bool {
+    style & WS_POPUP != 0
 }
 
 /// Whether a non-fullscreen window looks like an auxiliary dialog/popup/panel (settings, subtitle picker, context menu)
@@ -334,6 +348,7 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
             caption: has_caption(style),
             maximized_frame: has_maximized_frame(style),
             borderless_popup: is_borderless_popup(style),
+            popup: is_popup(style),
             uwp_frame: class.eq_ignore_ascii_case(UWP_FRAME_CLASS),
             capture: is_capture_overlay(h.0 as isize),
         })
@@ -626,6 +641,7 @@ mod tests {
             caption: false,
             maximized_frame: false,
             borderless_popup: false,
+            popup: false,
             uwp_frame: false,
             capture: false,
         }
@@ -716,6 +732,24 @@ mod tests {
         assert!(is_fullscreen(Some(&game(MON)), MON));
         assert!(is_fullscreen(Some(&game(Rect::new(-1, -1, 1921, 1081))), MON));
         assert!(!is_fullscreen(Some(&game(Rect::new(100, 100, 900, 700))), MON), "a smaller popup dialog is not full screen");
+    }
+
+    #[test]
+    fn a_popup_game_keeping_caption_and_sizing_frame_is_full_screen() {
+        // Minecraft (Java, SDL_app) after F11 on Windows 10, as measured: style 0x96CF0000 at [0, 0, 1921, 1080]
+        let style = 0x96CF_0000u32;
+        assert!(has_caption(style) && !has_maximized_frame(style) && !is_borderless_popup(style));
+        assert!(is_popup(style));
+        let game = |rect| Foreground { caption: true, popup: true, ..fg(rect) };
+        assert!(is_fullscreen(Some(&game(Rect::new(0, 0, 1921, 1080))), MON));
+        assert!(is_fullscreen(Some(&game(MON)), MON));
+        // the same window before F11 (0x16CF0000): no popup, and above the dock's band
+        assert!(!is_popup(0x16CF_0000));
+        assert!(!is_fullscreen(Some(&Foreground { caption: true, ..fg(Rect::new(-8, -8, 1928, 1040)) }), MON));
+        // a frame hanging over the edges is a maximised window's
+        assert!(!is_fullscreen(Some(&game(Rect::new(-8, -8, 1928, 1088))), MON));
+        assert!(!is_fullscreen(Some(&Foreground { maximized_frame: true, ..game(MON) }), MON));
+        assert!(!is_fullscreen(Some(&Foreground { ignored: true, ..game(MON) }), MON));
     }
 
     #[test]
