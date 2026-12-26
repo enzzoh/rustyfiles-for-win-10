@@ -1,3 +1,44 @@
+<h1 align="center">rustyfiles para Windows 10</h1>
+
+<p align="center">
+  <b>Um fork não oficial do <a href="https://github.com/gelenmedya/rustyfiles">rustyfiles</a> que corrige o que dá errado no Windows 10.</b><br>
+  <a href="README.md">English</a> · Português (Brasil)
+</p>
+
+<p align="center">
+  <a href="https://github.com/enzzoh/rustyfiles-for-win-10/releases/latest"><img alt="Última versão deste fork" src="https://img.shields.io/github/v/release/enzzoh/rustyfiles-for-win-10?label=release&labelColor=232326&color=ff6a1a"></a>
+  <img alt="Windows 10, x64" src="https://img.shields.io/badge/Windows_10-x64-3d3d44?labelColor=232326">
+  <a href="LICENSE"><img alt="Licença MIT" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/enzzoh/rustyfiles-for-win-10/releases/latest/download/rustyfiles-win-Setup.exe"><img alt="Baixar para Windows 10" src="https://img.shields.io/badge/Baixar_para_Windows_10-FF6A1A?style=for-the-badge"></a>
+  <a href="https://github.com/enzzoh/rustyfiles-for-win-10/releases/latest/download/rustyfiles-win-Portable.zip"><img alt="Zip portátil" src="https://img.shields.io/badge/Zip_port%C3%A1til-232326?style=for-the-badge"></a>
+</p>
+
+O rustyfiles é um gerenciador de arquivos rápido, escrito em Rust, com uma Dock que pode substituir a barra de tarefas do Windows e o
+Explorer. O original é feito primeiro para o Windows 11; este fork é feito para o Windows 10.
+
+**O que este fork muda**
+
+- **Dock:** a Dock fina volta a crescer na frente de uma janela maximizada e some em jogos de tela cheia que mantêm a moldura da janela.
+- **Captura de tela:** solta o mouse quando um jogo está prendendo ele e devolve quando a captura termina. O som da captura foi removido.
+- **Notificações:** com o rustyfiles no lugar do Explorer, clicar numa notificação traz o programa dela para a frente.
+
+A [lista completa de mudanças](https://github.com/gelenmedya/rustyfiles/compare/main...enzzoh:rustyfiles-for-win-10:main) está no GitHub.
+
+**Bom saber**
+
+- Só Windows x64. Aqui não há versão para ARM64, macOS ou Linux.
+- Cada nova versão estável do original é incorporada e compilada automaticamente, e as cópias instaladas se atualizam por este repositório.
+- Os arquivos não são assinados, então o SmartScreen ou um antivírus pode avisar. Para instalar assim mesmo: **Mais informações** › **Executar assim mesmo**.
+- Achou um problema nesta versão? Não reporte ao projeto original.
+
+Todo o crédito do rustyfiles é de [Özer Güzel](https://github.com/gelenmedya) e dos colaboradores do projeto. Este fork não tem ligação com eles.
+
+<details>
+<summary><b>README do projeto original</b> (os links de download dele instalam o original, não este fork)</summary>
+
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
@@ -608,3 +649,5 @@ Construído com [windows-rs](https://github.com/microsoft/windows-rs), [Velopack
 ## Licença
 
 MIT, veja [LICENSE](LICENSE). O fork do GPUI mantém a licença Apache-2.0 do Zed no próprio repositório.
+
+</details>

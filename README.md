@@ -1,3 +1,44 @@
+<h1 align="center">rustyfiles for Windows 10</h1>
+
+<p align="center">
+  <b>An unofficial fork of <a href="https://github.com/gelenmedya/rustyfiles">rustyfiles</a> that fixes what goes wrong on Windows 10.</b><br>
+  English · <a href="README.pt-BR.md">Português (Brasil)</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/enzzoh/rustyfiles-for-win-10/releases/latest"><img alt="Latest version of this fork" src="https://img.shields.io/github/v/release/enzzoh/rustyfiles-for-win-10?label=release&labelColor=232326&color=ff6a1a"></a>
+  <img alt="Windows 10, x64" src="https://img.shields.io/badge/Windows_10-x64-3d3d44?labelColor=232326">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/enzzoh/rustyfiles-for-win-10/releases/latest/download/rustyfiles-win-Setup.exe"><img alt="Download for Windows 10" src="https://img.shields.io/badge/Download_for_Windows_10-FF6A1A?style=for-the-badge"></a>
+  <a href="https://github.com/enzzoh/rustyfiles-for-win-10/releases/latest/download/rustyfiles-win-Portable.zip"><img alt="Portable zip" src="https://img.shields.io/badge/Portable_zip-232326?style=for-the-badge"></a>
+</p>
+
+rustyfiles is a fast file manager written in Rust, with a Dock that can take the place of Windows' taskbar and of Explorer. The
+original is made for Windows 11 first; this fork is made for Windows 10.
+
+**What this fork changes**
+
+- **Dock:** the thin Dock grows in front of a maximized window again, and it hides for full-screen games that keep their window frame.
+- **Screen snip:** it frees the mouse while a game holds it and gives it back when the snip is over. The snip sound is gone.
+- **Notifications:** with rustyfiles in Explorer's place, a click on a notification brings its program to the front.
+
+The [full list of changes](https://github.com/gelenmedya/rustyfiles/compare/main...enzzoh:rustyfiles-for-win-10:main) is on GitHub.
+
+**Good to know**
+
+- Windows x64 only. There is no ARM64, macOS or Linux build here.
+- Each new stable version of the original is merged and built automatically, and installed copies update themselves from this repository.
+- The files are not signed, so SmartScreen or an antivirus may warn. To install anyway: **More info** › **Run anyway**.
+- Found a problem in this version? Please don't report it to the original project.
+
+All credit for rustyfiles goes to [Özer Güzel](https://github.com/gelenmedya) and its contributors. This fork is not affiliated with them.
+
+<details>
+<summary><b>README of the original project</b> (its download links install the original, not this fork)</summary>
+
 <p align="center">
   <b>English</b> ·
   <a href="README.zh-CN.md">简体中文</a> ·
@@ -699,3 +740,5 @@ the [privacy policy](PRIVACY.md).
 ## License
 
 MIT, see [LICENSE](LICENSE). The GPUI fork keeps Zed's Apache-2.0 license in its own repository.
+
+</details>
