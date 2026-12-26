@@ -639,7 +639,7 @@ pub fn from_two_backgrounds(black: &[u32], white: &[u32], out: &mut [u32]) {
 }
 
 #[cfg(windows)]
-pub use win::{helper_main, restore_if_hidden};
+pub use win::{helper_main, pointer_held, restore_if_hidden};
 
 #[cfg(windows)]
 mod win {
@@ -1165,9 +1165,13 @@ mod win {
             }
             let m = mi.rcMonitor;
             let covers = wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom;
-            if !covers {
-                return false;
-            }
+            covers && pointer_held()
+        }
+    }
+
+    /// Whether the program in front has hidden or caught the pointer (a game with mouse look).
+    pub fn pointer_held() -> bool {
+        unsafe {
             let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
             let hidden = GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0;
             let mut clip = RECT::default();

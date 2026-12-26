@@ -19,6 +19,8 @@
 //! key (`rf_win::snip::escape`) reports it AND swallows it, so the same Escape does not also cancel the dialog or leave the full-screen
 //! video underneath; if the hook cannot be installed the key's state is looked at instead (`place::escape_down`) and the key does reach
 //! the other program. Every other key still goes to the program underneath.
+//! THE ONE EXCEPTION is a game that holds the pointer (`rf_win::cursor_blur::pointer_held`): it keeps it for as long as it is in front, so
+//! no area could be chosen. The toolbar takes the foreground from it, and it gets it back when the overlay closes.
 //!
 //! NOTHING STAYS UP BY ITSELF. An overlay that is up is taken away when another program comes to the front (Alt+Tab, a call, a lock
 //! screen), when a monitor is plugged or unplugged, and after two minutes (`plan::SessionWatch`); a picture that has not come in ten
@@ -85,6 +87,8 @@ struct Session {
     state: Entity<State>,
     overlays: Vec<WindowHandle<OverlayView>>,
     toolbar: Option<WindowHandle<ToolbarView>>,
+    /// The game that held the pointer when the overlay came up: it gets the foreground back.
+    game: Option<isize>,
     // (kept alive: dropping them stops them)
     _tasks: Vec<Task<()>>,
     /// The hook that takes Escape from the program underneath; it goes off with the session.
@@ -397,6 +401,8 @@ fn begin(captured: Captured, cx: &mut App) {
     let started = Instant::now();
     let fg0 = rf_win::snip::place::foreground();
     let fg0_ours = fg0 != 0 && rf_win::snip::place::is_ours(fg0);
+    // (asked before the overlays are shown: they hide the pointer themselves)
+    let game = (fg0 != 0 && !fg0_ours && rf_win::cursor_blur::pointer_held()).then_some(fg0);
     let mut guard = plan::SessionWatch::new_with_ours(fg0, fg0_ours, rf_win::snip::place::screen_signature());
     let esc = cx.spawn(async move |cx| {
         let mut watch = plan::EscWatch::default();
@@ -427,7 +433,7 @@ fn begin(captured: Captured, cx: &mut App) {
             }
         }
     });
-    cx.set_global(Session { state, overlays, toolbar, _tasks: vec![esc], _escape: grab });
+    cx.set_global(Session { state, overlays, toolbar, game, _tasks: vec![esc], _escape: grab });
 
     // the style, the procedure, the place and the show: from the message loop, the overlays first and the toolbar above them
     let bar_handle = toolbar;
@@ -455,6 +461,11 @@ fn begin(captured: Captured, cx: &mut App) {
         if let (Some(hwnd), Some(h)) = (toolbar_hwnd, bar_handle) {
             rf_win::snip::place::prepare_small(hwnd);
             rf_win::snip::place::place_small(hwnd, bar);
+            if game.is_some() {
+                // (the toolbar, not an overlay: an overlay in front would be raised over the toolbar, and the dock would take the
+                // full-screen game for gone and come back)
+                rf_win::snip::place::take_pointer(hwnd);
+            }
             cx.update(|cx| {
                 let _ = h.update(cx, |v, _, cx| v.start_glass(cx));
             });
@@ -469,6 +480,10 @@ fn close_session(cx: &mut App) -> Option<Session> {
         return None;
     }
     let s = cx.remove_global::<Session>();
+    // (only while the foreground is still ours: a program that came to the front meanwhile keeps it)
+    if let Some(game) = s.game.filter(|_| rf_win::snip::place::is_ours(rf_win::snip::place::foreground())) {
+        cx.background_executor().spawn(async move { rf_win::dock::launch::activate(game) }).detach();
+    }
     for h in &s.overlays {
         let _ = h.update(cx, |v, window, _| {
             v.release_picture(window);
@@ -516,9 +531,6 @@ fn take(region: Rect, cx: &mut App) {
     drop(session);
     let on = plan::notice_monitor(&region, &monitors);
     let autosave = cx.try_global::<Settings>().is_some_and(|s| s.snip_autosave);
-    if cx.try_global::<Settings>().is_some_and(|s| s.snip_sound) {
-        rf_win::sound::shutter();
-    }
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("rf-snip-copy".into()).spawn(move || {
@@ -605,13 +617,6 @@ pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement
             Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir. Ekran alıntısı Explorer çalışmıyorken Win+Shift+S ile (Windows tuşu anahtarı açıkken), Dock'un denetim merkezindeki düğmeyle ya da rustyfiles.exe --snip ile başlar.")),
             crate::settings_view::sw("snip-autosave", p, s.snip_autosave, |s, v| s.snip_autosave = v),
         ),
-        crate::settings_view::card(
-            p,
-            L::Camera,
-            t!("Alıntı alınınca ses çal"),
-            Some(t!("Bir alan seçip bırakınca kısa, yumuşak bir ses duyulur.")),
-            crate::settings_view::sw("snip-sound", p, s.snip_sound, |s, v| s.snip_sound = v),
-        ),
     ]
 }
 
@@ -639,7 +644,6 @@ mod tests {
     fn the_settings_card_is_off_by_default_and_changes_its_own_field() {
         let mut s = Settings::default();
         assert!(!s.snip_autosave, "nothing changes for a user who does not ask");
-        assert!(s.snip_sound, "the snip sound is on until turned off");
         s.snip_autosave = true;
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["snip_autosave"], true);

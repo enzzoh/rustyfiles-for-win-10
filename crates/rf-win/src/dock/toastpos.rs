@@ -17,15 +17,23 @@
 //! and grows downward to its height. Moved while it was a sliver, its bottom was put on the work area's bottom, and what it grew
 //! by afterwards hung below: the rule only ever moved a banner DOWN. Now a window lower than `MIN_H` is left alone (it is still
 //! opening), and a banner whose bottom is below the work area's while its top is above it is moved UP to stand on it.
+//!
+//! A CLICK WITH NO EXPLORER. The banner went and nothing else happened: with rustyfiles as the shell nobody lets the clicked banner's
+//! program come to the front, and Windows only flashes its window. So the click is noted here ([`take_click`]) and `attention.rs`, which
+//! hears the flash, brings that window forward.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetMessageW, GetWindowLongW, GetWindowRect, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+    DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect,
+    IsWindowVisible, KillTimer, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
 };
 
 /// A banner is narrower and lower than this (physical px); the notification centre is not.
@@ -35,6 +43,57 @@ const MAX_H: i32 = 900;
 const MAX_LIFT: i32 = 160;
 /// A banner's window is at least this high (the lowest measured was 152 px); lower, it is still opening.
 const MIN_H: i32 = 48;
+/// The banner's x, in its top right corner, with the window's shadow margin (px at 100 %).
+const CLOSE_BOX: i32 = 64;
+/// How long after a click a window that asks for the front is taken for the clicked banner's program.
+const CLICK_COUNTS: Duration = Duration::from_secs(3);
+
+/// The banner whose clicks are looked for (0: none).
+static BANNER: AtomicIsize = AtomicIsize::new(0);
+static CLICKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether a click at (`x`, `y`) is on the banner at `win` and not on its x.
+fn on_body(win: RECT, dpi: u32, x: i32, y: i32) -> bool {
+    let close = CLOSE_BOX * dpi as i32 / 96;
+    (win.left..win.right).contains(&x) && (win.top..win.bottom).contains(&y) && !(x >= win.right - close && y < win.top + close)
+}
+
+/// Whether a banner was clicked a moment ago. One click is one answer: the next call says no.
+pub fn take_click() -> bool {
+    CLICKED.lock().unwrap_or_else(|p| p.into_inner()).take().is_some_and(|t| t.elapsed() < CLICK_COUNTS)
+}
+
+/// Looks for a click while the banner is up, at a steady rate (a mouse hook would hold up the pointer of a game in front).
+unsafe extern "system" fn look_for_click(_hwnd: HWND, _msg: u32, timer: usize, _time: u32) {
+    let banner = HWND(BANNER.load(Ordering::Relaxed) as *mut _);
+    let (mut win, mut p) = (RECT::default(), POINT::default());
+    unsafe {
+        if !IsWindowVisible(banner).as_bool() || crate::tasklist::cloaked(banner) || GetWindowRect(banner, &mut win).is_err() {
+            let _ = KillTimer(None, timer);
+            BANNER.store(0, Ordering::Relaxed);
+            return;
+        }
+        // (not only "down now": a tap on a touchpad is over between two looks; both buttons, as they may be swapped)
+        let pressed = GetAsyncKeyState(VK_LBUTTON.0 as i32) != 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) != 0;
+        if pressed && GetCursorPos(&mut p).is_ok() && on_body(win, GetDpiForWindow(banner), p.x, p.y) {
+            let before = CLICKED.lock().unwrap_or_else(|p| p.into_inner()).replace(Instant::now());
+            if before.is_none_or(|t| t.elapsed() > CLICK_COUNTS) {
+                // (a warning, so that the log has it: without a "brought forward" after it, the program never asked for the front)
+                log::warn!("dock: a notification banner was clicked");
+            }
+        }
+    }
+}
+
+/// Starts looking for clicks on a banner, only where nobody else brings its program forward (Explorer does).
+fn watch_clicks(hwnd: HWND) {
+    if BANNER.load(Ordering::Relaxed) == 0 && crate::shellhost::mode::detect() != crate::shellhost::ShellMode::Shell {
+        return;
+    }
+    if BANNER.swap(hwnd.0 as isize, Ordering::Relaxed) == 0 {
+        unsafe { SetTimer(None, 0, 30, Some(look_for_click)) };
+    }
+}
 
 /// How far a banner window at `win` is moved for a work area that ends at `work_bottom` on a screen that ends at `screen_bottom`:
 /// down (more than 0) when it stands a little above the work area's bottom, up (less than 0) when it hangs below it; 0: it is left
@@ -89,6 +148,7 @@ fn place(hwnd: HWND) {
     if !is_toast_styles(style, ex_style) || !is_shell_experience(hwnd) {
         return;
     }
+    watch_clicks(hwnd);
     let mut win = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut win) }.is_err() {
         return;
@@ -143,6 +203,16 @@ mod tests {
 
     fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: rr, bottom: b }
+    }
+
+    #[test]
+    fn a_click_on_the_banner_counts_and_one_on_its_x_or_beside_it_does_not() {
+        let win = r(2164, 1240, 2560, 1392);
+        assert!(on_body(win, 96, 2300, 1300));
+        assert!(!on_body(win, 96, 2540, 1260), "the x");
+        assert!(!on_body(win, 144, 2480, 1320), "the x at 150 %");
+        assert!(!on_body(win, 96, 2100, 1300), "beside it");
+        assert!(!on_body(win, 96, 2300, 1392), "below it");
     }
 
     #[test]

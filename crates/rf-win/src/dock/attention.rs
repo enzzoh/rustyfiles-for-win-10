@@ -166,6 +166,12 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         super::iconwatch::destroyed(lp.0);
     }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
+    if wp.0 == HSHELL_FLASH && lp.0 != front && super::toastpos::take_click() {
+        // its notification banner was clicked, and with no Explorer Windows only flashes it (see `toastpos.rs`)
+        log::warn!("dock: the clicked notification's window {:#x} is brought forward", lp.0);
+        let window = lp.0;
+        std::thread::spawn(move || super::launch::activate(window));
+    }
     let changed = {
         let mut guard = WANTING.lock().unwrap_or_else(|e| e.into_inner());
         apply(guard.get_or_insert_with(HashSet::new), wp.0, lp.0, front)

@@ -4,7 +4,7 @@
 //! menu closed, on a change of scale), so the window's procedure holds the rectangle it was placed at.
 //!
 //! What it changes: only windows of this process (every function asks `is_ours` first). What it does not do: it never activates a
-//! window, and it never touches a window of Explorer or of any other program.
+//! window (but for [`take_pointer`], over a game), and it never touches a window of Explorer or of any other program.
 //!
 //! NOTHING OF THE SNIP TAKES THE FOREGROUND (`WS_EX_NOACTIVATE` on the overlays, the toolbar and the notice). Two reasons: a window that
 //! is clicked is raised above the other topmost windows, which would put an overlay over its own toolbar; and the program the user
@@ -276,6 +276,15 @@ pub fn place_small(hwnd: isize, r: Rect) -> bool {
         return false;
     }
     unsafe { SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), r.left, r.top, r.width().max(1), r.height().max(1), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW).is_ok() }
+}
+
+/// Takes the pointer from a game that holds it (`cursor_blur::pointer_held`): `hwnd`, a window of the snip, comes to the front, and the
+/// part of the screen the game kept the pointer in is lifted, without waiting for the game to notice.
+pub fn take_pointer(hwnd: isize) {
+    crate::window::bring_to_front(hwnd);
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::ClipCursor(None);
+    }
 }
 
 #[cfg(test)]

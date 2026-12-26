@@ -48,6 +48,8 @@ The setting `snip_autosave` (Settings -> Genel, "Ekran alıntısı"; **off by de
   `WM_MOUSEACTIVATE` with `MA_NOACTIVATE` itself: the toolkit answers `MA_ACTIVATE` for every window, an explicit answer the style is not
   known to override, as the dock's islands and the desktop cover found before). A click on an activatable overlay would raise it over
   its own toolbar (both are topmost), and the program the user was in keeps the keyboard, so there is nothing to give back.
+  The one exception is a game that hides or confines the pointer: it holds it for as long as it is in front, so the toolbar takes the
+  foreground (`place::take_pointer`) and the game gets it back when the overlay closes.
 * **Escape is taken, not just seen.** The overlay has no keyboard, so Escape would also reach the program underneath (cancel its
   dialog, abandon its rename, leave its full-screen video). While the overlay is up `escape.rs` holds a low-level keyboard hook, on a
   thread of its own, for that one key: a fresh plain Escape is reported to the snip and swallowed with its repeats and its release;
