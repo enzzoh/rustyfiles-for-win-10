@@ -651,7 +651,27 @@ fn topmost_on_monitor(monitor: Rect) -> bool {
 /// without breaking it (HyperIsland stays away then; over a borderless full-screen window it may show).
 pub fn exclusive_d3d() -> bool {
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+    // Windows' answer comes from Explorer, which reads the registry for every question; the key layer asks once per heartbeat, all day
+    // (issue 7115). A program in exclusive full screen covers its monitor, so with any other window in front there is nothing to ask.
+    foreground_covers_its_monitor() && unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Whether the window in front reaches over its whole monitor, whatever kind of window it is. Three plain reads, no other process asked.
+/// What cannot be read counts as covering, so that a caller asks further instead of missing a game.
+fn foreground_covers_its_monitor() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+    // SAFETY: plain reads of the window in front and its monitor; a window that went meanwhile fails.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let (mut window, mut mi) = (RECT::default(), MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() });
+        if hwnd.is_invalid() || GetWindowRect(hwnd, &mut window).is_err() || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return true;
+        }
+        let m = mi.rcMonitor;
+        window.left <= m.left && window.top <= m.top && window.right >= m.right && window.bottom >= m.bottom
+    }
 }
 
 /// Whether a program in front holds the screen in exclusive full screen, read two ways: Windows says so ([`exclusive_d3d`]), or the
