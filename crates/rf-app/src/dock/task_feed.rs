@@ -11,7 +11,7 @@
 //! With ONE dock nothing is kept: the listing is made at every request, as before, and the only addition is a lock.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
@@ -33,6 +33,20 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed { listeners: Vec::new(), watch: None });
 /// Counts the task-list events (a window came, went, was shown, hidden, minimised, restored or took the front).
 static EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Settings › Dock › "Show windows from all desktops" (`dock_all_desktops`, issue 5261).
+static ALL_DESKTOPS: AtomicBool = AtomicBool::new(false);
+
+/// Takes the setting over. Counted as an event when it changed: a listing made before it is of the other kind.
+pub fn set_all_desktops(on: bool) {
+    if ALL_DESKTOPS.swap(on, Ordering::SeqCst) != on {
+        EVENTS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn list() -> Groups {
+    rf_win::dock::identity::running_groups_on(ALL_DESKTOPS.load(Ordering::SeqCst))
+}
 
 struct Listing {
     events: u64,
@@ -76,7 +90,14 @@ fn on_change(changes: Changes) {
     if changes.list {
         // A window appeared, hid, closed, or cloaked (e.g. an unfocused window closed over a full-screen game).
         rf_win::dock::system::check_fullscreen_now();
+        // (a start that waits for its window, to move it to the clicked dock's screen; one atomic read when none waits)
+        super::open_here::task_changed();
     }
+}
+
+/// A window went to another monitor: every island lists again, so its app leaves the one dock and comes to the other at once.
+pub fn window_changed_monitor() {
+    on_change(Changes { list: false, titles: false, active: true });
 }
 
 /// Whether a listing made at `at_events` / `age` still answers a request that comes when the counter is `now_events`.
@@ -90,7 +111,7 @@ fn reusable(at_events: u64, now_events: u64, age: Duration) -> bool {
 pub fn running_groups(shared: bool) -> Groups {
     if !shared {
         LISTING.lock().unwrap_or_else(|p| p.into_inner()).take();
-        return rf_win::dock::identity::running_groups();
+        return list();
     }
     // (the lock is held across the listing on purpose: the island that comes second waits and then takes the first one's answer)
     let mut cache = LISTING.lock().unwrap_or_else(|p| p.into_inner());
@@ -101,7 +122,7 @@ pub fn running_groups(shared: bool) -> Groups {
     {
         return l.groups.clone();
     }
-    let groups = rf_win::dock::identity::running_groups();
+    let groups = list();
     *cache = Some(Listing { events: seen, at: Instant::now(), groups: groups.clone() });
     groups
 }

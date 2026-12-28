@@ -8,10 +8,16 @@
 //! THE LEFT ISLAND'S OWN LAUNCHERS. An app dropped on the left island (a file, an app of the Start panel, an icon dragged out of the
 //! middle island) goes on a second list in the same file (`PinFile::left`). Those apps stand on the left island whether they run or
 //! not and are not among the middle island's; an app is on one of the two lists. "Unpin" in a launcher's menu takes it off.
+//!
+//! A PIN OF ONE SCREEN. With a dock on every monitor a pin can be given to one of them ("Yalnızca bu ekrana sabitle" in the app's
+//! menu, `OwnPin::screen`): only that monitor's dock holds it, the others leave it out. It is one list still, in one order.
+//! A launcher of the left island is given to a screen by the same row, and a pin keeps its screen when it moves between the two. A pin
+//! whose monitor has no dock of its own (it is the main one, it is not plugged in, or the docks on the other monitors are off)
+//! stands on the main dock, so it is never on none.
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::ownpins::{self, Changed};
 use rf_win::dock::pinorder::Placed;
 use rf_win::dock::{DockApp, PinnedApp};
@@ -73,12 +79,49 @@ pub fn left_launchers() -> Vec<PinnedApp> {
     static LAST: std::sync::Mutex<Vec<PinnedApp>> = std::sync::Mutex::new(Vec::new());
     let Some(p) = path() else { return Vec::new() };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match ownpins::load_checked(&p) {
+    let loaded = ownpins::load_checked(&p);
+    // (the pins of one screen are taken from this read too, so the file is not read once more for them: issue 3636)
+    note_screens(&loaded);
+    match loaded {
         ownpins::Loaded::Found(f) => *last = f.left_alive(|f| f.exists()),
         ownpins::Loaded::Absent => last.clear(),
         ownpins::Loaded::Unreadable => {}
     }
     last.clone()
+}
+
+/// The pins and the left island's launchers that are given to one screen, each with its monitor's device path, as the pin file
+/// last said. They stay while the file cannot be read for a moment, as the lists themselves do: else every dock showed them until
+/// the next read. Kept with the monitor, not with a dock: which dock holds a pin is worked out anew every time.
+static SCREENS: std::sync::Mutex<Vec<(PinnedApp, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes [`SCREENS`] from the read of the pin file that [`left_launchers`] has just made.
+fn note_screens(loaded: &ownpins::Loaded) {
+    let mut last = SCREENS.lock().unwrap_or_else(|e| e.into_inner());
+    match loaded {
+        ownpins::Loaded::Found(f) => *last = f.alive_screens(|f| f.exists()),
+        ownpins::Loaded::Absent => last.clear(),
+        ownpins::Loaded::Unreadable => {}
+    }
+}
+
+/// The pins and the left island's launchers that are given to one screen, each with the dock that holds it: the device name of
+/// its monitor (`\\.\DISPLAY2`), or `None` for the main dock. `docks`: the monitors that have a dock of their own now. Reads no
+/// file: it goes by what [`left_launchers`] has just read, so that is called FIRST (the island asks for both in one go, in that
+/// order). Blocks only when there is such a pin (the monitors are asked for): a worker thread.
+pub fn screen_pins(docks: &[String]) -> Vec<(PinnedApp, Option<String>)> {
+    let given = SCREENS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if given.is_empty() {
+        return Vec::new();
+    }
+    let monitors = rf_win::desktop::monitors::list();
+    given.into_iter().map(|(pin, screen)| (pin, dock_of(&screen, &monitors, docks))).collect()
+}
+
+/// The dock that holds a pin given to the monitor `screen` (its device path): that monitor's own, by its device name, when it is
+/// connected and has one; else the main dock (`None`).
+fn dock_of(screen: &str, monitors: &[rf_win::desktop::monitors::MonitorInfo], docks: &[String]) -> Option<String> {
+    monitors.iter().find(|m| m.device_key == screen).map(|m| m.adapter_name.clone()).filter(|name| docks.contains(name))
 }
 
 /// The middle islands (one for each monitor's dock), so that a change of the list shows at once instead of at the island's next look
@@ -108,8 +151,9 @@ fn reload_islands(cx: &mut App) {
 
 /// Pins (`pin`) or unpins an app on the dock's own list, on a worker thread; the island reads the list again when it is written.
 pub fn set_pinned(app: DockApp, pin: bool, cx: &mut App) {
+    let keep_screen = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_pins_main_only);
     cx.spawn(async move |cx| {
-        let done = cx.background_executor().spawn(async move { apply(&app, pin) }).await;
+        let done = cx.background_executor().spawn(async move { apply(&app, pin, keep_screen) }).await;
         match done {
             Ok(Changed::Written) => {
                 log::info!("dock: {} {} the dock's own pin list", if pin { "pinned" } else { "took off" }, if pin { "to" } else { "from" });
@@ -117,6 +161,38 @@ pub fn set_pinned(app: DockApp, pin: bool, cx: &mut App) {
             }
             Ok(Changed::Same) => log::info!("dock: the pin list needed no change ({} for the app of the menu)", if pin { "it is already on it, or cannot be pinned" } else { "it is not on the dock's own list" }),
             Err(e) => log::warn!("dock: cannot change the pin list: {e:?}"),
+        }
+    })
+    .detach();
+}
+
+/// Gives an app's pin to the dock of one monitor only, pinning the app first when it is not pinned (`dock`: the device name of that
+/// dock's monitor, `None` for the main dock), on a worker thread; the islands read the list again when it is written. Back to every
+/// dock is [`set_pinned`].
+pub fn pin_to_screen(app: DockApp, dock: Option<String>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx
+            .background_executor()
+            .spawn(async move {
+                let monitors = rf_win::desktop::monitors::list();
+                let screen = monitors.into_iter().find(|m| match &dock {
+                    Some(name) => m.adapter_name == *name,
+                    None => m.primary,
+                });
+                match screen {
+                    Some(m) => apply_with(|f| f.pin_on(&app, Some(m.device_key), |p| p.exists())),
+                    // (the monitor went while the menu was open: nothing is changed)
+                    None => Ok(Changed::Same),
+                }
+            })
+            .await;
+        match done {
+            Ok(Changed::Written) => {
+                log::info!("dock: gave a pin to one screen's dock");
+                cx.update(reload_islands);
+            }
+            Ok(Changed::Same) => log::info!("dock: the pin is that screen's already, or the app cannot be pinned"),
+            Err(e) => log::warn!("dock: cannot give the pin to one screen: {e:?}"),
         }
     })
     .detach();
@@ -140,30 +216,44 @@ pub fn set_order(placed: Vec<Placed>, before: Vec<String>, cx: &mut App) {
     .detach();
 }
 
-/// Whether an app of the Start panel is on the dock (the middle island's effective pins or the left island's launchers).
-/// Blocks (disk, the shell): a worker thread.
-pub fn is_start_app_pinned(app: &rf_win::apps::App) -> bool {
+/// Returns `(can_pin, is_pinned)` for an app of the Start panel on the dock (the middle island's effective pins or the left island's
+/// launchers). Blocks (disk, the shell): a worker thread.
+pub fn start_app_dock_state(app: &rf_win::apps::App) -> (bool, bool) {
     use rf_win::dock::startdrag;
     let shortcut = startdrag::shortcut_of(app);
-    let Some(pin) = startdrag::dock_pin_of(app, shortcut.as_deref()) else { return false };
+    let Some(pin) = startdrag::dock_pin_of(app, shortcut.as_deref()) else { return (false, false) };
     let pins = effective_pins();
     let left = left_launchers();
-    startdrag::on_dock_lists(&pins, &left, &pin)
+    (true, startdrag::on_dock_lists(&pins, &left, &pin))
 }
 
 /// An app of the Start panel was dropped on the dock: it is added to the END of the dock's own list (a drop at a chosen place among the
 /// icons is not built), unless it is on it already, which is not said. On a worker thread; the island reads the list when it is written.
 pub fn pin_start_app(app: rf_win::apps::App, cx: &mut App) {
+    pin_start_app_then(app, cx, |_, _| {});
+}
+
+/// Same as [`pin_start_app`], invoking `on_done(pinned, cx)` once the write finishes so callers only report success when the pin was
+/// actually added.
+pub fn pin_start_app_then(app: rf_win::apps::App, cx: &mut App, on_done: impl FnOnce(bool, &mut App) + 'static) {
     cx.spawn(async move |cx| {
         let done = cx.background_executor().spawn(async move { apply_start_app(&app) }).await;
-        match done {
+        let pinned = match done {
             Ok(Changed::Written) => {
                 log::info!("dock: an app of the Start panel was added to the dock's own pin list");
                 cx.update(reload_islands);
+                true
             }
-            Ok(Changed::Same) => log::info!("dock: the app dropped on the dock is on the pin list already, or cannot be started again"),
-            Err(e) => log::warn!("dock: cannot add the dropped app to the pin list: {e:?}"),
-        }
+            Ok(Changed::Same) => {
+                log::info!("dock: the app dropped on the dock is on the pin list already, or cannot be started again");
+                false
+            }
+            Err(e) => {
+                log::warn!("dock: cannot add the dropped app to the pin list: {e:?}");
+                false
+            }
+        };
+        let _ = cx.update(|cx| on_done(pinned, cx));
     })
     .detach();
 }
@@ -191,6 +281,21 @@ pub fn pin_left_app(app: DockApp, cx: &mut App) {
     cx.spawn(async move |cx| {
         let done = cx.background_executor().spawn(async move { apply_with(|f| f.pin_left_app(&app)) }).await;
         left_done(done, cx);
+    })
+    .detach();
+}
+
+/// A launcher of the left island was dragged to the place of another one there. On a worker thread; the islands read the lists again
+/// when this is over, whatever came of it (the island had already shown the new order, as with [`set_order`]).
+pub fn move_left(app: DockApp, target: DockApp, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx.background_executor().spawn(async move { apply_with(|f| f.move_left(&app, &target)) }).await;
+        match done {
+            Ok(Changed::Written) => log::info!("dock: wrote the dragged order of the left island's launchers"),
+            Ok(Changed::Same) => log::info!("dock: the dragged order of the left island's launchers needed no change"),
+            Err(e) => log::warn!("dock: cannot write the order of the left island's launchers: {e:?}"),
+        }
+        cx.update(reload_islands);
     })
     .detach();
 }
@@ -258,7 +363,7 @@ pub fn pin_left_start_app(app: rf_win::apps::App, cx: &mut App) {
     .detach();
 }
 
-fn left_done(done: Result<Changed, ownpins::ChangeError>, cx: &mut gpui_kit::AsyncApp) {
+fn left_done(done: Result<Changed, ownpins::ChangeError>, cx: &mut gpui::AsyncApp) {
     match done {
         Ok(Changed::Written) => {
             log::info!("dock: the left island got a launcher of its own");
@@ -369,6 +474,7 @@ fn apply_desktop_virtual(kind: rf_core::desktop::virtuals::VirtualKind, name: St
         exe: None,
         launch,
         icon: IconRec::Shell { name: parsing },
+        screen: None,
     };
     apply_with(|f| f.pin_custom(pin))
 }
@@ -380,8 +486,8 @@ fn apply_desktop_path(path: &std::path::Path, is_dir: bool, name: String) -> Res
     }
 }
 
-/// The pin a shortcut (`.lnk`), a program (`.exe`) or a folder makes; `None` for any other file. A shortcut is copied into the dock's
-/// own folder here.
+/// The pin a shortcut (`.lnk` or `.url`), a program (`.exe`) or a folder makes; `None` for any other file. A shortcut is copied into
+/// the dock's own folder here.
 fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Result<Option<ownpins::OwnPin>, ownpins::ChangeError> {
     use ownpins::{IconRec, LaunchRec, OwnPin};
     if is_dir {
@@ -392,11 +498,28 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
             exe: None,
             launch: LaunchRec::Exe { path: exe, args: format!("\"{}\"", path.display()) },
             icon: IconRec::File { path: path.to_path_buf() },
+            screen: None,
         };
         return Ok(Some(pin));
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if ext == "lnk" {
+    if ext == "lnk" || ext == "url" {
+        // The shortcut is read the way the taskbar pins are read (issue 3843). The pin keeps the program and the app id it
+        // starts with and the icon location the shortcut names. Saved without them its running window had nothing to match
+        // and stood beside the pin as a second icon.
+        if let Some(parsed) = rf_win::dock::pins::pinned_from_shortcut(path, &name) {
+            let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
+            let copies = cfg_path.parent().map(|d| d.join(COPIES));
+            let pinned = match copies.as_deref() {
+                Some(dir) => rf_win::dock::startdrag::localized(parsed, dir),
+                None => parsed,
+            };
+            return Ok(Some(OwnPin::from_pinned(&pinned)));
+        }
+        if ext == "url" {
+            return Ok(None);
+        }
+        // A shortcut that names no program and no app id still starts what it points at. It stays a plain launcher.
         let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
         let copies = cfg_path.parent().map(|d| d.join(COPIES));
         let target = copies.as_deref().and_then(|dir| copy_shortcut(path, dir)).unwrap_or_else(|| path.to_path_buf());
@@ -406,6 +529,7 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
             exe: None,
             launch: LaunchRec::Link { path: target.clone() },
             icon: IconRec::File { path: target },
+            screen: None,
         };
         return Ok(Some(pin));
     }
@@ -416,6 +540,7 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
             exe: Some(path.to_string_lossy().to_lowercase()),
             launch: LaunchRec::Exe { path: path.to_path_buf(), args: String::new() },
             icon: IconRec::File { path: path.to_path_buf() },
+            screen: None,
         };
         return Ok(Some(pin));
     }
@@ -452,8 +577,16 @@ fn apply_unpin_start_app(app: &rf_win::apps::App) -> Result<Changed, ownpins::Ch
     apply_with(|f| startdrag::remove_from_dock(f, &pin))
 }
 
-fn apply(app: &DockApp, pin: bool) -> Result<Changed, ownpins::ChangeError> {
-    apply_with(|f| if pin { f.pin_with(app, |p| p.exists()) } else { f.unpin(app) })
+fn apply(app: &DockApp, pin: bool, keep_screen: bool) -> Result<Changed, ownpins::ChangeError> {
+    apply_with(|f| if pin { pin_from_menu(f, app, keep_screen, |p| p.exists()) } else { f.unpin(app) })
+}
+
+/// "Pin to the dock" and "pin to every screen" of the app's menu: pinned from there it is every dock's, and a pin that was one
+/// screen's is every dock's again. Not with the pins on the main screen only (`keep_screen`, issue 1644): the screens show nowhere
+/// then, so an app that looks unpinned on another monitor's dock may have a screen (a launcher of the left island, running there),
+/// and taking it away would be a change nobody sees. It is only pinned when it is not on the dock yet.
+fn pin_from_menu(f: &mut ownpins::PinFile, app: &DockApp, keep_screen: bool, exists: impl Fn(&std::path::Path) -> bool) -> bool {
+    if keep_screen { f.pin_with(app, exists) } else { f.pin_on(app, None, exists) }
 }
 
 fn apply_with(edit: impl FnOnce(&mut ownpins::PinFile) -> bool) -> Result<Changed, ownpins::ChangeError> {
@@ -490,41 +623,57 @@ fn retry_attempts<T>(attempts: usize, mut attempt: impl FnMut() -> Option<T>, mu
 
 /// The taskbar's pins for the seeding, `None` when the read cannot be believed: the shell did not answer, or it answered "no pins" while
 /// the pin folder could not be listed or held shortcuts that could not be read (an empty answer like that would make an empty list the
-/// dock's list for good).
+/// dock's list for good). Shortcuts that still cannot be read when the folder is looked at again a second later are broken: they are
+/// left out and the answer is believed.
 fn read_taskbar_for_seed() -> Option<Vec<PinnedApp>> {
     use rf_win::dock::pins;
-    // (each outcome leaves a line: issue 1336, a Dock that began with only the Recycle Bin and Downloads left nothing in the log to
-    // tell why; issue 3459, a single 15 s STA timeout left dock-pins.json unseeded until the user pinned again, so retry briefly)
-    let Some(reports) = retry_attempts(
-        SEED_ATTEMPTS,
-        || rf_win::sta::call(std::time::Duration::from_secs(15), || pins::inspect_pins(&pins::RealDisk)),
-        |attempt| {
-            log::warn!("dock: the shell did not answer with the taskbar's pins in time (attempt {attempt}/{SEED_ATTEMPTS}); retrying");
-            std::thread::sleep(SEED_RETRY_PAUSE);
-        },
-    ) else {
-        log::warn!("dock: the shell did not answer with the taskbar's pins in time; nothing is seeded now");
-        return None;
-    };
-    let apps: Vec<PinnedApp> = reports.iter().filter_map(|r| r.app.clone()).collect();
-    if !apps.is_empty() {
-        log::info!("dock: {} of the taskbar's {} pins are copied to the Dock", apps.len(), reports.len());
-        return Some(apps);
-    }
-    let listed = match pins::pin_folder() {
-        Some(dir) => match std::fs::read_dir(&dir) {
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        },
-        None => false,
-    };
-    let unreadable = reports.iter().filter(|r| r.facts.is_none()).count();
-    if ownpins::empty_read_is_believable(listed, unreadable) {
-        log::info!("dock: the taskbar has no pins that are apps ({} entries, folder listed: {listed}); the Dock begins with its places only", reports.len());
-        Some(apps)
-    } else {
-        log::warn!("dock: the taskbar's pins came back empty but could not be read properly (folder listed: {listed}, unreadable shortcuts: {unreadable}); nothing is seeded");
-        None
+    // the shortcuts that could not be read at the look before, when there was one
+    let mut unreadable_before: Option<Vec<String>> = None;
+    loop {
+        // (each outcome leaves a line: issue 1336, a Dock that began with only the Recycle Bin and Downloads left nothing in the log to
+        // tell why; issue 3459, a single 15 s STA timeout left dock-pins.json unseeded until the user pinned again, so retry briefly)
+        let Some(reports) = retry_attempts(
+            SEED_ATTEMPTS,
+            || rf_win::sta::call(std::time::Duration::from_secs(15), || pins::inspect_pins(&pins::RealDisk)),
+            |attempt| {
+                log::warn!("dock: the shell did not answer with the taskbar's pins in time (attempt {attempt}/{SEED_ATTEMPTS}); retrying");
+                std::thread::sleep(SEED_RETRY_PAUSE);
+            },
+        ) else {
+            log::warn!("dock: the shell did not answer with the taskbar's pins in time; nothing is seeded now");
+            return None;
+        };
+        let apps: Vec<PinnedApp> = reports.iter().filter_map(|r| r.app.clone()).collect();
+        if !apps.is_empty() {
+            log::info!("dock: {} of the taskbar's {} pins are copied to the Dock", apps.len(), reports.len());
+            return Some(apps);
+        }
+        let listed = match pins::pin_folder() {
+            Some(dir) => match std::fs::read_dir(&dir) {
+                Ok(_) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            },
+            None => false,
+        };
+        let unreadable: Vec<String> = reports.iter().filter(|r| r.unreadable()).map(|r| r.file.clone()).collect();
+        if ownpins::empty_read_is_believable(listed, unreadable.len()) {
+            log::info!("dock: the taskbar has no pins that are apps ({} entries, folder listed: {listed}); the Dock begins with its places only", reports.len());
+            return Some(apps);
+        }
+        // (a shortcut that still cannot be read a moment later is broken, not held: it is left out, as it is beside other pins. Without
+        // this one broken shortcut and no other pin made every "Pin to the dock" fail for good - Discord, 1.3.4-beta.3)
+        if listed && let Some(before) = &unreadable_before {
+            if ownpins::unreadable_lasts(before, &unreadable) {
+                log::warn!("dock: {} of the taskbar's shortcuts cannot be read twice in a row ({}); they are left out and the Dock begins with its places only", unreadable.len(), unreadable.join(", "));
+                return Some(apps);
+            }
+        }
+        if !listed || unreadable_before.is_some() {
+            log::warn!("dock: the taskbar's pins came back empty but could not be read properly (folder listed: {listed}, unreadable shortcuts: {}); nothing is seeded", unreadable.len());
+            return None;
+        }
+        unreadable_before = Some(unreadable);
+        std::thread::sleep(SEED_RETRY_PAUSE);
     }
 }
 
@@ -539,7 +688,46 @@ fn copy_shortcut(from: &std::path::Path, dir: &std::path::Path) -> Option<PathBu
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_shortcut, retry_attempts};
+    use super::{copy_shortcut, dock_of, pin_from_menu, retry_attempts};
+
+    #[test]
+    fn pin_to_the_dock_takes_no_screen_away_while_the_pins_are_on_the_main_screen_only() {
+        use rf_win::dock::ownpins::PinFile;
+        use rf_win::dock::{DockApp, IconSource, Launch};
+        // a launcher of the left island, given to a side screen: with the setting on its app, running there, looks like any running
+        // app and its menu offers "pin to the dock"
+        let tool = r"c:\apps\tool.exe";
+        let app = DockApp { key: tool.into(), name: "Tool".into(), pinned: false, launch: Some(Launch::Exe { path: tool.into(), args: String::new() }), icon: IconSource::Window(1), windows: vec![1], active: false };
+        let mut f = PinFile { seeded: true, ..PinFile::default() };
+        assert!(f.pin_left_app(&app) && f.pin_on(&app, Some("side".into()), |_| true));
+        assert!(!pin_from_menu(&mut f, &app, true, |_| true), "it is on the dock: nothing changes");
+        assert_eq!(f.left[0].screen.as_deref(), Some("side"));
+        // with the setting off the same row makes it every dock's, as "pin to every screen" does
+        assert!(pin_from_menu(&mut f, &app, false, |_| true));
+        assert_eq!(f.left[0].screen, None);
+    }
+
+    #[test]
+    fn a_pin_of_one_screen_is_on_that_screens_dock_or_on_the_main_one() {
+        use rf_win::desktop::monitors::MonitorInfo;
+        let monitor = |key: &str, name: &str, primary: bool| MonitorInfo { device_key: key.into(), adapter_name: name.into(), rect: Default::default(), work: Default::default(), primary, dpi: 96, scale_percent: 100 };
+        let monitors = [monitor("main", r"\\.\DISPLAY1", true), monitor("left", r"\\.\DISPLAY2", false)];
+        let docks = [r"\\.\DISPLAY2".to_string()];
+        assert_eq!(dock_of("left", &monitors, &docks).as_deref(), Some(r"\\.\DISPLAY2"));
+        // the main screen's pin, an unplugged screen's, and any screen's while the other monitors have no dock: the main dock
+        assert_eq!(dock_of("main", &monitors, &docks), None);
+        assert_eq!(dock_of("gone", &monitors, &docks), None);
+        assert_eq!(dock_of("left", &monitors, &[]), None);
+        // plugged in again under another name, the monitor is the same one: the pin is on its dock
+        let again = [monitor("main", r"\\.\DISPLAY1", true), monitor("left", r"\\.\DISPLAY5", false)];
+        assert_eq!(dock_of("left", &again, &[r"\\.\DISPLAY5".to_string()]).as_deref(), Some(r"\\.\DISPLAY5"));
+        // another monitor made the main one: the pins follow their monitors. The old main one has a dock of its own now and its
+        // pins are there; the new main one's are on the main dock
+        let swapped = [monitor("main", r"\\.\DISPLAY1", false), monitor("left", r"\\.\DISPLAY2", true)];
+        let docks = [r"\\.\DISPLAY1".to_string()];
+        assert_eq!(dock_of("main", &swapped, &docks).as_deref(), Some(r"\\.\DISPLAY1"));
+        assert_eq!(dock_of("left", &swapped, &docks), None);
+    }
 
     #[test]
     fn a_shortcut_is_copied_beside_the_pin_file_and_the_original_is_left_alone() {

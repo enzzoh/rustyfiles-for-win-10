@@ -13,10 +13,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::panel::{self as geo, CloseCause};
 
 use super::panel_parts::Look;
@@ -253,7 +252,7 @@ impl Render for EjectView {
         }
         let pal = super::panel::palette(cx);
         let look = Look::of(pal);
-        let grown = super::grow_host::view_frame(super::panel::EJECT, cx);
+        let grown = super::grow_host::view_frame(super::panel::EJECT, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
@@ -267,7 +266,7 @@ impl Render for EjectView {
         let list = state.drives.clone();
         let (text, secondary) = (look.pal.text().hsla(), look.pal.text_secondary().hsla());
         let (hover, pressed, field) = (look.pal.hover_fill().hsla(), look.pal.press_plate().hsla(), look.pal.field_fill().hsla());
-        let danger: Hsla = gpui_kit::rgb(0xE5484D).into();
+        let danger: Hsla = gpui::rgb(0xE5484D).into();
 
         let mut body = v_flex().size_full().p(px(PAD)).opacity(frame.opacity).mt(px(frame.drop_px));
         if list.is_empty() {
@@ -301,7 +300,7 @@ impl Render for EjectView {
                     .px(px(8.))
                     .gap(px(10.))
                     .items_center()
-                    .child(Icon::new(L::HardDrive).size(px(18.)).flex_shrink_0().text_color(text))
+                    .child(Icon::new(L::HardDrive).size(icon::LG).text_color(text))
                     .child(
                         v_flex()
                             .flex_1()
@@ -312,10 +311,12 @@ impl Render for EjectView {
                     .child(button),
             );
         }
+        let font = super::host::dock_font(cx);
         div()
             .id("eject-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))

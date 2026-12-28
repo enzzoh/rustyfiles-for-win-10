@@ -252,10 +252,10 @@ enum SettingsContent {
         case .startup:
             return pick(generalPool(), ["When rustyfiles starts", "Specific pages"])
                 + pick(advancedRows(), ["Open rustyfiles when you log in", "Keep running when the last window closes",
-                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch",
+                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch", "Bar look", "Bar position",
                                         "Open disks when they're connected"])
         case .integration:
-            return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles"])
+            return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles", "Terminal command"])
         case .operations:
             return pick(advancedRows(), ["Show progress", "Clear finished operations", "Notify when long operations finish"])
         case .theme:
@@ -263,7 +263,7 @@ enum SettingsContent {
             return pick(a, ["Theme", "Window material", "Surface wash", "Accent colour", "Icons", "App icon", "Font", "Text size", "Interface scale"])
                 + [.section(String(localized: "File list background"))] + pick(a, ["Background colour", "Background picture", "Picture visibility"])
         case .window:
-            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Show the status bar"])
+            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Extend stripes to empty space", "Show the status bar"])
         case .bars:
             let a = appearancePool()
             return pick(a, ["Show the command bar", "Bookmarks bar"]) + [.section(String(localized: "Command bar buttons"))]
@@ -276,12 +276,13 @@ enum SettingsContent {
             return pick(after(appearancePool(), String(localized: "Home sections")), titles: AppSettings.HomeSection.allCases.map(\.title))
         case .tabs:
             return pick(generalPool(), [
-                "A new tab opens", "Closing the last tab", "Always switch to a newly opened tab", "Open saved sessions in this window",
+                "A new tab opens", "Closing the last tab", "New tabs open beside the current one", "Always switch to a newly opened tab", "Open saved sessions in this window",
                 "Type in the address bar of a new tab", "The folder's path on tabs", "Close buttons on tabs", "Terminal button on tabs",
                 "Tabs as wide as their names", "Folders opened from other apps open in a new window",
+                "Switch to the tab that already shows a folder instead of opening another",
             ])
         case .twinPane:
-            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
+            return pick(generalPool(), ["Dual pane orientation", "Open new tabs in dual pane", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
         case .view:
             return pick(filesPool(), [
                 "Show hidden items", "Show macOS system files", "Show file extensions", "Show thumbnails", "Mark videos",
@@ -552,6 +553,9 @@ extension SettingsContent {
                     options: [("side", String(localized: "Side by side")), ("stacked", String(localized: "One above the other"))],
                     get: { AppSettings.dualStacked ? "stacked" : "side" }, set: { AppSettings.dualStacked = $0 == "stacked" })),
             .card(
+                title: String(localized: "Open new tabs in dual pane"), detail: nil, icon: "columns-2",
+                control: .toggle(get: { AppSettings.dualPaneNewTabs }, set: { AppSettings.dualPaneNewTabs = $0 })),
+            .card(
                 title: String(localized: "Dual pane: each pane shows its path"), detail: nil, icon: "columns-2",
                 control: .toggle(get: { AppSettings.dualPanePaths }, set: { AppSettings.dualPanePaths = $0 })),
             .card(
@@ -564,6 +568,9 @@ extension SettingsContent {
                 control: .choice(
                     options: [("window", String(localized: "Closes the window")), ("home", String(localized: "Keeps the window and shows Home"))],
                     get: { AppSettings.lastTabClose }, set: { AppSettings.lastTabClose = $0 })),
+            .card(
+                title: String(localized: "New tabs open beside the current one"), detail: String(localized: "Off: at the end of the tab bar"), icon: "square-plus",
+                control: .toggle(get: { AppSettings.newTabsBeside }, set: { AppSettings.newTabsBeside = $0 })),
             .card(
                 title: String(localized: "Always switch to a newly opened tab"), detail: nil, icon: "arrow-right-left",
                 control: .toggle(get: { AppSettings.switchToNewTab }, set: { AppSettings.switchToNewTab = $0 })),
@@ -591,6 +598,10 @@ extension SettingsContent {
                 title: String(localized: "Folders opened from other apps open in a new window"),
                 detail: String(localized: "Off: they open as a tab in the front window."), icon: "app-window",
                 control: .toggle(get: { AppSettings.externalInNewWindow }, set: { AppSettings.externalInNewWindow = $0 })),
+            .card(
+                title: String(localized: "Switch to the tab that already shows a folder instead of opening another"),
+                detail: String(localized: "For files and folders from other apps, such as Show in Finder. The file is selected there."), icon: "panel-top",
+                control: .toggle(get: { AppSettings.reuseExistingTab }, set: { AppSettings.reuseExistingTab = $0 })),
         ]
     }
 
@@ -1689,7 +1700,7 @@ enum FerryPage {
                 icon: "eye",
                 control: .choice(
                     options: [("off", String(localized: "No one")), ("trusted", String(localized: "Trusted devices only")), ("everyone", String(localized: "Everyone (10 minutes)"))],
-                    get: { switch FerrySettings.visibility { case .off: "off"; case .everyone: "everyone"; case .trusted: "trusted" } },
+                    get: { switch svc.visibility { case .off: "off"; case .everyone: "everyone"; case .trusted: "trusted" } },
                     set: { svc.setVisibility($0 == "off" ? .off : $0 == "everyone" ? .everyone : .trusted) })),
             .card(
                 title: String(localized: "Device name"), detail: FerrySettings.effectiveName, icon: "pencil",
