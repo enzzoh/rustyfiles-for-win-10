@@ -1489,6 +1489,8 @@ pub fn toggle(cx: &mut App) {
         log::info!("quick search: a full screen program is in front and the window stays closed");
         return;
     }
+    // (the file index is let go of while nobody searches: it is read again while the window comes up)
+    rf_win::indexer::wake();
     let images = match host(cx).images.clone() {
         Some(i) => i,
         None => {
