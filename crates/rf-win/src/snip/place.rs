@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GCL_STYLE, HTCLIENT, SetCursor, WM_SETCURSOR, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindowLongPtrW, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED,
+    CallWindowProcW, CreateCursor, DefWindowProcW, GCL_STYLE, HCURSOR, HTCLIENT, SetCursor, WM_SETCURSOR, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindowLongPtrW, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_MOUSEACTIVATE,
     WM_NCDESTROY, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -48,8 +48,8 @@ struct Held {
     prev: isize,
     /// The outer rectangle the window is to have, once placed.
     want: Option<Rect>,
-    /// An overlay: the system's pointer is hidden over it, the overlay draws its own cross (the toolbar and the notice keep it).
-    no_pointer: bool,
+    /// An overlay: the pointer shown over it ([`cross_cursor`]); 0 for the toolbar and the notice, which keep the toolkit's.
+    cross: isize,
 }
 
 static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
@@ -91,13 +91,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     if let Some(reply) = no_activate_reply(msg) {
         return LRESULT(reply);
     }
-    // The overlay draws its own cross at the pointer. The toolkit's cross cursor was not put up on these windows (they never become
-    // active), so the arrow stayed beside the drawn cross (2026-12-14); over the client area the pointer is taken away instead.
-    if msg == WM_SETCURSOR && (lp.0 & 0xFFFF) as u32 == HTCLIENT && held().iter().any(|h| h.hwnd == key && h.no_pointer) {
-        unsafe {
-            SetCursor(None);
+    // The toolkit's cross cursor was not put up on these windows (they never become active, 2026-12-14), so it is done here.
+    if msg == WM_SETCURSOR && (lp.0 & 0xFFFF) as u32 == HTCLIENT {
+        let cross = held().iter().find(|h| h.hwnd == key).map_or(0, |h| h.cross);
+        if cross != 0 {
+            unsafe {
+                SetCursor(Some(HCURSOR(cross as *mut _)));
+            }
+            return LRESULT(1);
         }
-        return LRESULT(1);
     }
     match msg {
         WM_WINDOWPOSCHANGING => {
@@ -167,10 +169,60 @@ pub fn prepare(hwnd: isize) -> anyhow::Result<()> {
         set(DWMWA_EXCLUDED_FROM_PEEK, 1);
         install_proc(hwnd)?;
     }
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) }.max(96) as i32;
+    let cross = cross_cursor((CROSS_ARM * dpi + 48) / 96);
     if let Some(h) = held().iter_mut().find(|h| h.hwnd == hwnd) {
-        h.no_pointer = true;
+        h.cross = cross;
     }
     Ok(())
+}
+
+/// Length of the cross's arms at 100 %, px.
+const CROSS_ARM: i32 = 11;
+
+/// The two masks of the cross (AND, XOR; one bit a pixel) and the side of its square: a white line with a dark edge on both sides, which
+/// shows on any colour. Windows' own cross inverts what is under it and could not be seen on white (a user, 2026-12-14).
+fn cross_masks(arm: i32) -> (i32, Vec<u8>, Vec<u8>) {
+    let c = arm + 1;
+    // (whole 32-pixel steps: a row of a mask is a whole number of words)
+    let side = (2 * c + 1 + 31) / 32 * 32;
+    let (mut and, mut xor) = (vec![0xFFu8; (side * side / 8) as usize], vec![0u8; (side * side / 8) as usize]);
+    for y in 0..=2 * c {
+        for x in 0..=2 * c {
+            let (dx, dy) = ((x - c).abs(), (y - c).abs());
+            let (at, bit) = ((y * side / 8 + x / 8) as usize, 0x80u8 >> (x % 8));
+            if dx.min(dy) <= 1 {
+                and[at] &= !bit;
+            }
+            if dx.min(dy) == 0 && dx.max(dy) <= arm {
+                xor[at] |= bit;
+            }
+        }
+    }
+    (side, and, xor)
+}
+
+/// The cross as a real cursor. It was drawn in the overlay before, and so came a frame or more behind the pointer whenever a game kept
+/// the graphics card busy; Windows moves a cursor by itself. Made once for each size and kept. 0 when Windows refused (the toolkit's
+/// pointer stays).
+fn cross_cursor(arm: i32) -> isize {
+    static MADE: Mutex<Vec<(i32, isize)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(&(_, cursor)) = made.iter().find(|m| m.0 == arm) {
+        return cursor;
+    }
+    let (side, and, xor) = cross_masks(arm);
+    // SAFETY: both masks are `side` x `side` pixels of one bit, rows of whole words
+    match unsafe { CreateCursor(None, arm + 1, arm + 1, side, side, and.as_ptr().cast(), xor.as_ptr().cast()) } {
+        Ok(c) => {
+            made.push((arm, c.0 as isize));
+            c.0 as isize
+        }
+        Err(e) => {
+            log::warn!("snip: the cross pointer could not be made: {e}");
+            0
+        }
+    }
 }
 
 /// Puts the snip's procedure in front of the toolkit's on this window, once (it answers a click's activation itself, and the overlays'
@@ -183,7 +235,7 @@ fn install_proc(hwnd: isize) -> anyhow::Result<()> {
     if old == 0 {
         anyhow::bail!("the window procedure of {hwnd:#x} could not be replaced");
     }
-    held().push(Held { hwnd, prev: old, want: None, no_pointer: false });
+    held().push(Held { hwnd, prev: old, want: None, cross: 0 });
     Ok(())
 }
 
@@ -278,10 +330,18 @@ pub fn place_small(hwnd: isize, r: Rect) -> bool {
     unsafe { SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), r.left, r.top, r.width().max(1), r.height().max(1), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW).is_ok() }
 }
 
-/// Takes the pointer from a game that holds it (`cursor_blur::pointer_held`): `hwnd`, a window of the snip, comes to the front, and the
-/// part of the screen the game kept the pointer in is lifted, without waiting for the game to notice.
+/// Takes the mouse from the game in front: `hwnd`, a window of the snip, comes to the front, and the part of the screen the game kept
+/// the pointer in is lifted, without waiting for the game to notice.
 pub fn take_pointer(hwnd: isize) {
     crate::window::bring_to_front(hwnd);
+    if !is_ours(foreground()) {
+        log::warn!("snip: Windows did not give the foreground; the game keeps reading the mouse");
+    }
+    free_pointer();
+}
+
+/// Lifts the part of the screen a program has shut the pointer into.
+pub fn free_pointer() {
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::ClipCursor(None);
     }
@@ -319,6 +379,21 @@ mod tests {
         assert!(sig[2] > 0 && sig[3] > 0 && sig[4] >= 1, "{sig:?}");
         assert_eq!(sig, screen_signature(), "steady while nothing is plugged");
         let _ = foreground();
+    }
+
+    #[test]
+    fn the_cross_is_a_white_line_with_a_dark_edge_and_nothing_around_it() {
+        for arm in [11, 14, 17, 22, 33] {
+            let (side, and, xor) = cross_masks(arm);
+            assert_eq!((and.len(), xor.len()), ((side * side / 8) as usize, (side * side / 8) as usize));
+            let bit = |m: &[u8], x: i32, y: i32| m[(y * side / 8 + x / 8) as usize] & (0x80 >> (x % 8)) != 0;
+            let c = arm + 1;
+            let at = |x, y| (bit(&and, x, y), bit(&xor, x, y));
+            let (white, black, clear) = ((false, true), (false, false), (true, false));
+            assert_eq!([at(c, c), at(c - arm, c), at(c, c + arm)], [white; 3]);
+            assert_eq!([at(c - 1, 0), at(c + 1, 2 * c), at(0, c)], [black; 3], "the edge, at the ends too");
+            assert_eq!([at(0, 0), at(c + 2, c + 2), at(side - 1, side - 1)], [clear; 3]);
+        }
     }
 
     #[test]

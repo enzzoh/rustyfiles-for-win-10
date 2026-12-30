@@ -32,7 +32,15 @@ pub struct ToolbarView {
 
 impl ToolbarView {
     pub fn new(state: Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&state, |_, _, cx| cx.notify());
+        // (the model changes with every move of a drag; the bar shows only the mode, and drawing it each time slowed the drag down)
+        let mut shown = state.read(cx).model.mode();
+        let sub = cx.observe(&state, move |_, state, cx| {
+            let mode = state.read(cx).model.mode();
+            if mode != shown {
+                shown = mode;
+                cx.notify();
+            }
+        });
         ToolbarView { state, hwnd: crate::look::window::hwnd_of(window), dark: rf_win::accent::system_is_dark(), popup: None, _watch: None, _sub: sub }
     }
 

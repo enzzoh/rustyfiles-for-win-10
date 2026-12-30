@@ -23,8 +23,6 @@ pub struct OverlayView {
     image: Arc<RenderImage>,
     /// The last pointer position handed to the model (device px): a move of less than a pixel is not news.
     last: Option<Pt>,
-    /// Where the pointer is over this overlay (window px), for the drawn cross; `None` while it is over another monitor.
-    pointer: Option<Point<Pixels>>,
     _sub: Subscription,
 }
 
@@ -32,7 +30,7 @@ impl OverlayView {
     pub fn new(ix: usize, state: Entity<State>, image: Arc<RenderImage>, cx: &mut Context<Self>) -> Self {
         // every overlay redraws when the model changes (a drag that began on another monitor shows here too)
         let sub = cx.observe(&state, |_, _, cx| cx.notify());
-        OverlayView { ix, state, image, last: None, pointer: None, _sub: sub }
+        OverlayView { ix, state, image, last: None, _sub: sub }
     }
 
     /// The window is going: its picture leaves the toolkit's atlas now (a screen is tens of megabytes).
@@ -46,18 +44,18 @@ impl OverlayView {
     }
 
     fn moved(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.pointer != Some(pos) {
-            self.pointer = Some(pos);
-            cx.notify();
-        }
         let p = self.to_screen(pos, cx);
         if self.last == Some(p) {
             return;
         }
         self.last = Some(p);
         self.state.update(cx, |s, cx| {
+            // (the cross is the system's pointer: a move that changes no rectangle has nothing to draw)
+            let before = s.model.highlight();
             s.model.pointer_moved(p);
-            cx.notify();
+            if s.model.highlight() != before {
+                cx.notify();
+            }
         });
     }
 
@@ -153,15 +151,7 @@ impl Render for OverlayView {
                 );
             }
         }
-        if let Some(at) = self.pointer {
-            root = root.children(cross_at(at));
-        }
         root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.moved(ev.position, cx)))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered && this.pointer.take().is_some() {
-                    cx.notify();
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -173,24 +163,4 @@ impl Render for OverlayView {
             // (a drag is delivered to the window it began in, also when the button comes up beyond its edge)
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.released(ev.position, cx)))
     }
-}
-
-/// Half the length of the drawn cross's arms, window px.
-const CROSS_ARM: f32 = 11.0;
-
-/// A cross drawn at the pointer: a white line with a dark edge on both sides. Windows' own cross cursor inverts what is under it, and
-/// over the frozen picture of the screen it did not show on white (a user, 2026-12-14: "on white parts of the background the cross is
-/// not visible"); this one shows on any colour, and lies over the system's cross where that one does show.
-fn cross_at(at: Point<Pixels>) -> Vec<Div> {
-    let (x, y) = (f32::from(at.x).round(), f32::from(at.y).round());
-    let edge = hsla(0.0, 0.0, 0.0, 0.65);
-    let line = hsla(0.0, 0.0, 1.0, 0.95);
-    let bar = |left: f32, top: f32, w: f32, h: f32, c: Hsla| div().absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).bg(c);
-    let a = CROSS_ARM;
-    vec![
-        bar(x - a - 1.0, y - 1.0, 2.0 * a + 3.0, 3.0, edge),
-        bar(x - 1.0, y - a - 1.0, 3.0, 2.0 * a + 3.0, edge),
-        bar(x - a, y, 2.0 * a + 1.0, 1.0, line),
-        bar(x, y - a, 1.0, 2.0 * a + 1.0, line),
-    ]
 }

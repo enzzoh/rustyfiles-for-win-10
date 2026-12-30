@@ -21,8 +21,9 @@
 //! key (`rf_win::snip::escape`) reports it AND swallows it, so the same Escape does not also cancel the dialog or leave the full-screen
 //! video underneath; if the hook cannot be installed the key's state is looked at instead (`place::escape_down`) and the key does reach
 //! the other program. Every other key still goes to the program underneath.
-//! THE ONE EXCEPTION is a game that holds the pointer (`rf_win::cursor_blur::pointer_held`): it keeps it for as long as it is in front, so
-//! no area could be chosen. The toolbar takes the foreground from it, and it gets it back when the overlay closes.
+//! THE ONE EXCEPTION is a game: one that holds the pointer (`rf_win::cursor_blur::pointer_held`) keeps it for as long as it is in front, so
+//! no area could be chosen, and a full-screen one that has let the pointer go still reads the mouse and the keys while it is in front
+//! and can catch the pointer again. The toolbar takes the foreground from it, and it gets it back when the overlay closes.
 //!
 //! NOTHING STAYS UP BY ITSELF. An overlay that is up is taken away when another program comes to the front (Alt+Tab, a call, a lock
 //! screen), when a monitor is plugged or unplugged, and after two minutes (`plan::SessionWatch`); a picture that has not come in ten
@@ -89,7 +90,7 @@ struct Session {
     state: Entity<State>,
     overlays: Vec<WindowHandle<OverlayView>>,
     toolbar: Option<WindowHandle<ToolbarView>>,
-    /// The game that held the pointer when the overlay came up: it gets the foreground back.
+    /// The game that was in front when the overlay came up: it gets the foreground back.
     game: Option<isize>,
     // (kept alive: dropping them stops them)
     _tasks: Vec<Task<()>>,
@@ -356,6 +357,9 @@ fn hidden_popup(x: f32, y: f32, w: f32, h: f32, display: Option<DisplayId>, back
         is_resizable: false,
         is_minimizable: false,
         window_background: background,
+        // (the snip's windows are never the active one, and GPUI draws an inactive window at 30 frames a second at most: the rectangle
+        // of a drag ran behind the pointer; the Dock's pop-ups lift the limit for the same reason)
+        inactive_frame_interval: None,
         ..Default::default()
     }
 }
@@ -426,8 +430,10 @@ fn begin(captured: Captured, cx: &mut App) {
     let started = Instant::now();
     let fg0 = rf_win::snip::place::foreground();
     let fg0_ours = fg0 != 0 && rf_win::snip::place::is_ours(fg0);
-    // (asked before the overlays are shown: they hide the pointer themselves)
-    let game = (fg0 != 0 && !fg0_ours && rf_win::cursor_blur::pointer_held()).then_some(fg0);
+    // (asked before the overlays are shown; an exclusive full-screen program that does not hold the pointer is left alone: it would be
+    // minimized and change the screen's mode, which ends the snip)
+    use rf_win::dock::fullscreen::{exclusive_full_screen, foreground_is_fullscreen};
+    let game = (fg0 != 0 && !fg0_ours && (rf_win::cursor_blur::pointer_held() || (foreground_is_fullscreen() && !exclusive_full_screen()))).then_some(fg0);
     let mut guard = plan::SessionWatch::new_with_ours(fg0, fg0_ours, rf_win::snip::place::screen_signature());
     let esc = cx.spawn(async move |cx| {
         let mut watch = plan::EscWatch::default();
@@ -436,6 +442,10 @@ fn begin(captured: Captured, cx: &mut App) {
             let keep_going = cx.update(|cx| {
                 if !cx.has_global::<Session>() {
                     return false;
+                }
+                // (a game can catch the pointer once more before it has noticed that it is no longer in front)
+                if game.is_some() {
+                    rf_win::snip::place::free_pointer();
                 }
                 let pressed = if rf_win::snip::escape::active() { rf_win::snip::escape::take_pressed() } else { watch.feed(rf_win::snip::place::escape_down()) };
                 if pressed {
