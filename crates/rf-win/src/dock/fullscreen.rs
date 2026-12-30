@@ -267,6 +267,16 @@ pub fn is_frameless(style: u32, window: Rect, client: Rect) -> bool {
     style & (WS_THICKFRAME | WS_MAXIMIZE) == 0 && client == window
 }
 
+/// The Dock checks this even while the foreground window is idle. Ask Windows for the owner
+/// or client coordinates only when the style leaves that part of the answer open.
+fn frame_facts(style: u32, rect: Rect, owned: impl FnOnce() -> bool, client: impl FnOnce() -> Option<Rect>) -> (bool, bool) {
+    if has_maximized_frame(style) {
+        return (is_ordinary_maximized(style, !has_caption(style) && owned()), false);
+    }
+    let frameless = style & (WS_THICKFRAME | WS_MAXIMIZE) == 0 && client().is_some_and(|c| is_frameless(style, rect, c));
+    (false, frameless)
+}
+
 /// The client area on the screen. `None` when it cannot be read.
 fn client_on_screen(h: windows::Win32::Foundation::HWND) -> Option<Rect> {
     use windows::Win32::Foundation::{POINT, RECT};
@@ -337,16 +347,20 @@ fn has_shell_ancestor(h: windows::Win32::Foundation::HWND) -> bool {
     for _ in 0..6 {
         let parent = unsafe { GetAncestor(cur, GA_PARENT) };
         let owner = unsafe { GetWindow(cur, GW_OWNER) }.unwrap_or_default();
+        let mut desktop_parent = false;
         for up in [parent, owner] {
             // (the desktop window itself, "#32769", is every top-level window's parent: not a sign of a shell overlay)
             if !up.0.is_null() && up != cur {
                 let c = class_of(up);
+                if up == parent {
+                    desktop_parent = c == "#32769";
+                }
                 if c != "#32769" && is_shell_class(&c) {
                     return true;
                 }
             }
         }
-        if parent.0.is_null() || parent == cur || class_of(parent) == "#32769" {
+        if parent.0.is_null() || parent == cur || desktop_parent {
             return false;
         }
         cur = parent;
@@ -372,6 +386,7 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
         let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
         let rect = Rect::new(r.left, r.top, r.right, r.bottom);
+        let (maximized_frame, frameless) = frame_facts(style, rect, || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.0.is_null()), || client_on_screen(h));
         Some(Foreground {
             rect,
             ignored: pid != GetCurrentProcessId() && is_ignored_process(pid),
@@ -382,10 +397,10 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
             shell: is_shell_class(&class) || has_shell_ancestor(h) || crate::desktop::cover::is_cover(h.0 as isize) || crate::desktop::cover::is_marked_cover(h.0 as isize),
             own: pid == GetCurrentProcessId(),
             caption: has_caption(style),
-            maximized_frame: is_ordinary_maximized(style, GetWindow(h, GW_OWNER).is_ok_and(|o| !o.0.is_null())),
+            maximized_frame,
             borderless_popup: is_borderless_popup(style),
             popup: is_popup(style),
-            frameless: client_on_screen(h).is_some_and(|c| is_frameless(style, rect, c)),
+            frameless,
             uwp_frame: class.eq_ignore_ascii_case(UWP_FRAME_CLASS),
             capture: is_capture_overlay(h.0 as isize),
         })
@@ -798,6 +813,23 @@ mod tests {
     use super::*;
 
     const MON: Rect = Rect::new(0, 0, 1920, 1080);
+
+    #[test]
+    fn frame_checks_skip_unneeded_calls_and_keep_the_same_answers() {
+        for bits in 0u32..16 {
+            let style = [WS_MAXIMIZE, WS_THICKFRAME, WS_CAPTION_BITS, WS_POPUP].iter().enumerate()
+                .filter(|(i, _)| bits & (1 << i) != 0).fold(0, |s, (_, flag)| s | flag);
+            for owned in [true, false] {
+                for client in [None, Some(MON), Some(Rect::new(0, 30, 1920, 1080))] {
+                    let expected = (is_ordinary_maximized(style, owned), client.is_some_and(|c| is_frameless(style, MON, c)));
+                    assert_eq!(frame_facts(style, MON, || owned, || client), expected);
+                }
+            }
+        }
+        for style in [WS_THICKFRAME, WS_THICKFRAME | WS_MAXIMIZE | WS_CAPTION_BITS] {
+            frame_facts(style, MON, || panic!("unneeded owner"), || panic!("unneeded client"));
+        }
+    }
 
     fn fg(rect: Rect) -> Foreground {
         Foreground {
