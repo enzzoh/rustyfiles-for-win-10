@@ -1168,22 +1168,42 @@ impl Index {
     }
 
     /// Whether `dir` is a folder the index leaves out, or inside one (below the root).
-    fn inside_skipped(&self, dir: &Path) -> bool {
-        dir.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(skipped)
+    fn inside_skipped<'a>(&self, dir: &'a Path, parents: &mut HashMap<&'a Path, bool>, batch: bool) -> bool {
+        dir.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(|a| {
+            // Checking CACHEDIR.TAG touches the disk. Sibling folders share their parents
+            // for this refresh only: a tag added or removed later must be seen next time.
+            if batch && a != dir {
+                *parents.entry(a).or_insert_with(|| skipped(a))
+            } else {
+                skipped(a)
+            }
+        })
     }
 
     /// Step 1 of a refresh (needs only to read the index): the folders' nodes and their current
     /// children.
     pub fn plan_refresh(&self, dirs: &[PathBuf]) -> RefreshPlan {
         let mut nodes: Vec<(u32, PathBuf)> = Vec::new();
+        // A journal catch-up can report thousands of folders. Use the same map for
+        // deduplication and the child lookup so the first pass doesn't grow quadratically.
+        let mut wanted = HashMap::new();
+        let mut parents = HashMap::new();
         for d in dirs {
             // a change directly in a left-out folder (node_modules, .git…) must not bring its
             // contents into the index
-            if self.inside_skipped(d) {
+            if self.inside_skipped(d, &mut parents, dirs.len() > 1) {
                 continue;
             }
             if let Some(n) = self.node_of(d) {
-                if !nodes.iter().any(|(m, _)| *m == n) {
+                let new = if dirs.len() <= 16 {
+                    !nodes.iter().any(|(m, _)| *m == n)
+                } else if let std::collections::hash_map::Entry::Vacant(e) = wanted.entry(n) {
+                    e.insert(nodes.len());
+                    true
+                } else {
+                    false
+                };
+                if new {
                     nodes.push((n, d.clone()));
                 }
             }
@@ -1194,7 +1214,6 @@ impl Index {
         }
         // their current children, in one pass (a few folders: a short list beats hashing)
         let many = nodes.len() > 16;
-        let wanted: HashMap<u32, usize> = if many { nodes.iter().enumerate().map(|(k, (n, _))| (*n, k)).collect() } else { HashMap::new() };
         let mut kids: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
         for i in 1..self.parent.len() {
             if self.flags[i] & REMOVED != 0 {
@@ -1817,6 +1836,45 @@ mod tests {
         assert_eq!(names(&ix.search("yepyeni", None, false, 10).unwrap()), ["yepyeni.txt"]);
         assert!(ix.search("main", None, false, 10).unwrap().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sibling_refreshes_see_cache_tags_appear_and_disappear() {
+        let root = tree("batch-tag");
+        let parent = root.join("shared");
+        let dirs = [parent.join("first"), parent.join("second")];
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        assert_eq!(ix.plan_refresh(&dirs).dirs.len(), 2);
+        std::fs::write(parent.join(CACHE_TAG), b"cache").unwrap();
+        assert!(ix.plan_refresh(&dirs).dirs.is_empty());
+        std::fs::remove_file(parent.join(CACHE_TAG)).unwrap();
+        assert_eq!(ix.plan_refresh(&dirs).dirs.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_folders_keep_their_first_path_and_the_right_children() {
+        let root = PathBuf::from(r"C:\Batch");
+        let mut ix = Index::empty(root.clone());
+        let mut paths = Vec::new();
+        for i in 0..40 {
+            let dir = ix.push(0, &format!("dir{i}"), DIR);
+            ix.push(dir, &format!("file{i}"), 0);
+            paths.push(root.join(format!("dir{i}")));
+            paths.push(root.join(format!("DIR{i}")));
+        }
+        for count in [0, 1, 16, 17, 32, 33, 80] {
+            let plan = ix.plan_refresh(&paths[..count]);
+            assert_eq!(plan.dirs.len(), count.div_ceil(2));
+            for (i, dir) in plan.dirs.iter().enumerate() {
+                assert_eq!(dir.path, paths[2 * i]);
+                assert_eq!(dir.kids.len(), 1);
+                assert_eq!(dir.kids[0].name, format!("file{i}"));
+            }
+        }
     }
 
     /// A refresh planned before the index was compacted is not applied (ids changed); the
