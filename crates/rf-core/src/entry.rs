@@ -367,6 +367,13 @@ fn matches_folded(patterns: &[String], name: &str) -> bool {
 
 /// [`glob`] on an ASCII name against a lowercase ASCII pattern, without case.
 fn glob_ascii(p: &[u8], s: &[u8]) -> bool {
+    // A file-type filter like "*.jpg" only needs the last bytes, even in a folder of long names.
+    // Keep the old literal-star rule for names from archives that Windows couldn't store.
+    if let Some(suffix) = p.strip_prefix(b"*")
+        && !suffix.iter().any(|&b| b == b'*' || b == b'?') && !s.contains(&b'*')
+    {
+        return s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
+    }
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
         if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
@@ -584,6 +591,16 @@ fn regex_query(text: &str) -> Option<regex::Regex> {
 #[cfg(test)]
 mod fold_tests {
     use super::*;
+
+    #[test]
+    fn suffix_filters_match_the_full_glob() {
+        for name in ["", "a", "AaAaB", "report.PDF", "A.tar.gz", ".jpg", "a*b", "2026.txt", "X[1]"] {
+            for p in ["*.pdf", "*.tar.gz", "*.jpg", "*b", "*?b", "*a*b", "a*", "*[1]", "*"] {
+                let expected = glob(&p.chars().collect::<Vec<_>>(), &fold_case(name).chars().collect::<Vec<_>>());
+                assert_eq!(glob_ascii(p.as_bytes(), name.as_bytes()), expected, "{name} / {p}");
+            }
+        }
+    }
 
     #[test]
     fn turkish_matching() {
