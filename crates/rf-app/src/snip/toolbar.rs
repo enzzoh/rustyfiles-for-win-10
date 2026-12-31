@@ -69,6 +69,7 @@ impl ToolbarView {
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
+            s.moves.take();
             s.model.set_mode(mode);
             cx.notify();
         });

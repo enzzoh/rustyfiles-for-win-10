@@ -83,6 +83,7 @@ pub struct State {
     pub model: Model,
     /// A missed release after Alt+Tab must not copy a stale selection into the new app.
     drag_foreground: isize,
+    moves: std::sync::Arc<rf_win::snip::place::DragMoves>,
     /// One per monitor, in the model's order.
     pub sources: Vec<Source>,
 }
@@ -383,7 +384,13 @@ fn begin(captured: Captured, cx: &mut App) {
     let infos = rf_win::desktop::monitors::list();
     let pointer = rf_win::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
-    let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), drag_foreground: 0, sources: sources.clone() });
+    let moves = std::sync::Arc::new(rf_win::snip::place::DragMoves::default());
+    let state = cx.new(|_| State {
+        model: Model::new(monitors.clone(), windows),
+        drag_foreground: 0,
+        moves: moves.clone(),
+        sources: sources.clone(),
+    });
 
     let mut overlays = Vec::new();
     let mut placed: Vec<(isize, Rect)> = Vec::new();
@@ -473,6 +480,12 @@ fn begin(captured: Captured, cx: &mut App) {
                     }
                     let state = state.clone();
                     let recovered = state.update(cx, |s, cx| {
+                        // A fast drag can finish before its first frame, including over a different window.
+                        if !down {
+                            if let Some(last) = s.moves.take() {
+                                s.model.pointer_moved(last);
+                            }
+                        }
                         let result = s.model.recover_release(down);
                         if result == Some(Selection::Pending) {
                             cx.notify();
@@ -502,7 +515,7 @@ fn begin(captured: Captured, cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut shown = 0usize;
         for (hwnd, rect) in placed {
-            if let Err(e) = rf_win::snip::place::prepare(hwnd) {
+            if let Err(e) = rf_win::snip::place::prepare_with_moves(hwnd, moves.clone()) {
                 log::warn!("snip: {e:#}");
                 continue;
             }

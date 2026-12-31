@@ -20,7 +20,9 @@
 //!
 //! COMPILED, UNIT-TESTED FOR WHAT IS PURE, NEVER RUN against a real window in this increment: the live test is the lead's.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use super::geom::Pt;
 
 use rf_core::desktop::geom::Rect;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -50,6 +52,42 @@ struct Held {
     want: Option<Rect>,
     /// An overlay: the pointer shown over it ([`cross_cursor`]); 0 for the toolbar and the notice, which keep the toolkit's.
     cross: isize,
+    /// Shared by the full-screen overlays of just this snip. Small windows keep normal hover events.
+    moves: Option<Arc<DragMoves>>,
+}
+
+/// One pending position for the next frame. The first move goes through GPUI to request a
+/// frame. Faster mice can then replace that point without doing layout or dispatching more events.
+/// Taking it reopens normal delivery, so a stationary pointer never starts a polling loop.
+#[derive(Default)]
+pub struct DragMoves(Mutex<Option<Pt>>);
+
+impl DragMoves {
+    /// True when the caller needs to schedule a frame.
+    pub fn queue(&self, point: Pt) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).replace(point).is_none()
+    }
+
+    pub fn take(&self) -> Option<Pt> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn replace_pending(&self, origin: Rect, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+        use windows::Win32::System::SystemServices::MK_LBUTTON;
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+        if msg != WM_MOUSEMOVE || wp.0 & MK_LBUTTON.0 as usize == 0 {
+            return false;
+        }
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_none() {
+            return false;
+        }
+        // WM_MOUSEMOVE packs signed physical client coordinates, including moves outside capture.
+        let x = lp.0 as i16 as i32;
+        let y = (lp.0 >> 16) as i16 as i32;
+        *pending = Some((origin.left + x, origin.top + y));
+        true
+    }
 }
 
 static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
@@ -86,7 +124,16 @@ pub fn no_activate_reply(msg: u32) -> Option<isize> {
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let key = hwnd.0 as isize;
     // (the lock is held for a lookup only: a call out of here can come back in, for the same window)
-    let prev = held().iter().find(|h| h.hwnd == key).map(|h| h.prev);
+    let prev = {
+        let windows = held();
+        let entry = windows.iter().find(|h| h.hwnd == key);
+        if let Some(Held { want: Some(rect), moves: Some(moves), .. }) = entry {
+            if moves.replace_pending(*rect, msg, wp, lp) {
+                return LRESULT(0);
+            }
+        }
+        entry.map(|h| h.prev)
+    };
     let Some(prev) = prev else { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) } };
     if let Some(reply) = no_activate_reply(msg) {
         return LRESULT(reply);
@@ -141,6 +188,15 @@ pub fn overlay_ex_style(ex: u32) -> u32 {
 /// Turns a window that has been created and not yet shown into an overlay window: its style, its look, its procedure. Must run on the
 /// thread that owns the window. Does not move, show or activate it; [`place`] does. Can be called again.
 pub fn prepare(hwnd: isize) -> anyhow::Result<()> {
+    prepare_overlay(hwnd, None)
+}
+
+/// Prepare a screen overlay with one shared slot for all monitors' pending drag moves.
+pub fn prepare_with_moves(hwnd: isize, moves: Arc<DragMoves>) -> anyhow::Result<()> {
+    prepare_overlay(hwnd, Some(moves))
+}
+
+fn prepare_overlay(hwnd: isize, moves: Option<Arc<DragMoves>>) -> anyhow::Result<()> {
     let h = hwnd_of(hwnd);
     if !crate::window::exists(hwnd) {
         anyhow::bail!("{hwnd:#x} is not a window");
@@ -173,6 +229,7 @@ pub fn prepare(hwnd: isize) -> anyhow::Result<()> {
     let cross = cross_cursor((CROSS_ARM * dpi + 48) / 96);
     if let Some(h) = held().iter_mut().find(|h| h.hwnd == hwnd) {
         h.cross = cross;
+        h.moves = moves;
     }
     Ok(())
 }
@@ -235,7 +292,7 @@ fn install_proc(hwnd: isize) -> anyhow::Result<()> {
     if old == 0 {
         anyhow::bail!("the window procedure of {hwnd:#x} could not be replaced");
     }
-    held().push(Held { hwnd, prev: old, want: None, cross: 0 });
+    held().push(Held { hwnd, prev: old, want: None, cross: 0, moves: None });
     Ok(())
 }
 
@@ -358,6 +415,47 @@ pub fn free_pointer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn packed(x: i16, y: i16) -> LPARAM {
+        LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize)
+    }
+
+    #[test]
+    fn a_burst_of_drag_moves_only_requests_one_frame_and_keeps_the_last_point() {
+        let moves = DragMoves::default();
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN};
+        let monitor = Rect::new(-1920, -200, 0, 880);
+        let drag = |x, y| moves.replace_pending(monitor, WM_MOUSEMOVE, WPARAM(1), packed(x, y));
+        assert!(!drag(1, 2), "pass the first move to GPUI");
+        assert!(moves.queue((-1919, -198)));
+        for x in 2..=2000 {
+            assert!(drag(x, 45));
+        }
+        // Reverse direction across both client edges just before the frame.
+        assert!(drag(-12, -5));
+        assert!(!moves.replace_pending(monitor, WM_MOUSEMOVE, WPARAM(0), packed(70, 40)));
+        assert!(!moves.replace_pending(monitor, WM_RBUTTONDOWN, WPARAM(3), packed(70, 40)));
+        assert!(!moves.replace_pending(monitor, WM_LBUTTONUP, WPARAM(0), packed(70, 40)));
+        assert_eq!(moves.take(), Some((-1932, -205)));
+        assert!(!drag(50, 50));
+        assert_eq!(moves.take(), None);
+    }
+
+    #[test]
+    fn one_drag_can_cross_the_toolbar_and_finish_before_a_frame() {
+        use crate::snip::geom::Monitor;
+        use crate::snip::model::{Model, Outcome};
+        let moves = DragMoves::default();
+        let rect = Rect::new(0, 0, 1920, 1080);
+        let mut model = Model::new(vec![Monitor { rect, scale: 1.5 }], vec![]);
+        model.press((100, 300));
+        assert!(moves.queue((400, 230)));
+        assert!(!moves.queue((930, 50)), "toolbar shares the outstanding request");
+        assert_eq!(moves.take(), Some((930, 50)));
+        assert_eq!(model.release((1100, 35)), Outcome::Take(Rect::new(100, 35, 1100, 300)));
+        assert_eq!(moves.take(), None, "a late callback cannot move the finished selection");
+        assert!(moves.queue((300, 100)), "a new drag can schedule its first frame");
+    }
 
     #[test]
     fn the_overlay_is_a_plain_pop_up_and_a_tool_window_that_is_never_activated() {

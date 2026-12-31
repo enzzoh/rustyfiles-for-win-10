@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gpui::*;
 use rf_core::desktop::geom::Rect;
-use rf_win::snip::geom::{self, Monitor};
+use rf_win::snip::geom::{self, Monitor, Pt};
 use rf_win::snip::model::{self, Outcome};
 
 use super::{State, plan};
@@ -50,6 +50,7 @@ impl OverlayView {
         let m = self.state.read(cx).model.monitors()[self.ix];
         let p = geom::to_screen(&m, (pos.x.into(), pos.y.into()));
         self.state.update(cx, |s, cx| {
+            s.moves.take();
             s.drag_foreground = rf_win::snip::place::foreground();
             s.model.press(p);
             cx.notify();
@@ -58,10 +59,40 @@ impl OverlayView {
 
     fn cancelled(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| {
+            s.moves.take();
             s.model.cancel();
         });
         cx.defer(super::cancel);
     }
+}
+
+fn show_pointer(state: &Entity<State>, p: Pt, cx: &mut App) {
+    if state.read(cx).model.pointer() == Some(p) {
+        return;
+    }
+    state.update(cx, |s, cx| {
+        let before = s.model.highlight();
+        s.model.pointer_moved(p);
+        if s.model.highlight() != before {
+            cx.notify();
+        }
+    });
+}
+
+/// Sample just before drawing. The live position can already be ahead of queued Windows messages.
+/// After button-up, only use the last point that belonged to the drag.
+fn show_drag_frame(state: &Entity<State>, cx: &mut App) {
+    let s = state.read(cx);
+    let Some(last) = s.moves.take() else { return };
+    if !s.model.dragging() {
+        return;
+    }
+    let p = if rf_win::snip::place::primary_down() {
+        rf_win::snip::place::cursor().unwrap_or(last)
+    } else {
+        last
+    };
+    show_pointer(state, p, cx);
 }
 
 /// The original window can keep capture outside its bounds. Listen during the capture phase,
@@ -71,7 +102,7 @@ pub(super) fn pointer_events(state: Entity<State>, surface: Monitor, toolbar: bo
         |_, _, _| (),
         move |_, _, window, _| {
             let moves = state.clone();
-            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
@@ -83,14 +114,13 @@ pub(super) fn pointer_events(state: Entity<State>, surface: Monitor, toolbar: bo
                     return;
                 }
                 let p = geom::to_screen(&surface, (ev.position.x.into(), ev.position.y.into()));
-                if model.pointer() != Some(p) {
-                    moves.update(cx, |s, cx| {
-                        let before = s.model.highlight();
-                        s.model.pointer_moved(p);
-                        if s.model.highlight() != before {
-                            cx.notify();
-                        }
-                    });
+                if model.dragging() {
+                    if moves.read(cx).moves.queue(p) {
+                        let state = moves.clone();
+                        window.on_next_frame(move |_, cx| show_drag_frame(&state, cx));
+                    }
+                } else if model.mode() != model::Mode::Region {
+                    show_pointer(&moves, p, cx);
                 }
             });
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
@@ -99,6 +129,8 @@ pub(super) fn pointer_events(state: Entity<State>, surface: Monitor, toolbar: bo
                 }
                 let p = geom::to_screen(&surface, (ev.position.x.into(), ev.position.y.into()));
                 let outcome = state.update(cx, |s, cx| {
+                    // Never wait for a frame or replace the precise button-up point with a sample.
+                    s.moves.take();
                     let outcome = s.model.release(p);
                     // A successful release closes the windows. Repainting the empty selection first flashes a dim frame.
                     if outcome == Outcome::Pending {
