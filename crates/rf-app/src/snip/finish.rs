@@ -62,7 +62,8 @@ pub fn process(parts: &[Part<'_>], region: Rect, save_dir: Option<&Path>, clip: 
     let formats = Formats::of(&frame);
     drop(frame);
     let copied = write(clip, &formats);
-    let png = (!formats.png.is_empty()).then(|| Arc::new(formats.png.clone()));
+    let png = (!formats.png.is_empty()).then(|| Arc::new(formats.png));
+    drop((formats.dib, formats.dibv5));
     let saved = match (save_dir, &png) {
         // (the folder goes with the error: "the system cannot find the file specified" alone said nothing of where, Discord 2026-12-20)
         (Some(dir), Some(png)) => Some(save_png(dir, png, &stem(), now).map_err(|e| format!("{}: {e}", dir.display()))),

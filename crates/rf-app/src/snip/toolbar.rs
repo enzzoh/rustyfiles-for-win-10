@@ -23,6 +23,7 @@ fn modes() -> [(Mode, L, &'static str); 3] {
 
 pub struct ToolbarView {
     state: Entity<State>,
+    surface: rf_win::snip::geom::Monitor,
     hwnd: isize,
     dark: bool,
     popup: Option<PopupGlass>,
@@ -31,7 +32,7 @@ pub struct ToolbarView {
 }
 
 impl ToolbarView {
-    pub fn new(state: Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(state: Entity<State>, surface: rf_win::snip::geom::Monitor, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // (the model changes with every move of a drag; the bar shows only the mode, and drawing it each time slowed the drag down)
         let mut shown = state.read(cx).model.mode();
         let sub = cx.observe(&state, move |_, state, cx| {
@@ -41,7 +42,7 @@ impl ToolbarView {
                 cx.notify();
             }
         });
-        ToolbarView { state, hwnd: crate::look::window::hwnd_of(window), dark: rf_win::accent::system_is_dark(), popup: None, _watch: None, _sub: sub }
+        ToolbarView { state, surface, hwnd: crate::look::window::hwnd_of(window), dark: rf_win::accent::system_is_dark(), popup: None, _watch: None, _sub: sub }
     }
 
     /// The window has its place and is shown: the glass goes behind it. A window that cannot get glass keeps the plain fill.
@@ -99,6 +100,7 @@ impl Render for ToolbarView {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx))),
             );
         }
+        let bar = bar.child(super::overlay::pointer_events(self.state.clone(), self.surface, true));
         bar.child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
             h_flex()
                 .id("snip-close")

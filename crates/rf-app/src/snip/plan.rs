@@ -107,6 +107,22 @@ pub fn label_width(chars: usize) -> f32 {
 /// The label's height, logical px.
 pub const LABEL_H: f32 = 26.0;
 
+/// The label can be on a different monitor from the outline. Compute its footprint without
+/// formatting a new string for every monitor on every mouse move.
+pub fn label_on(m: &Monitor, r: Rect, limit: &Rect) -> Option<((i32, i32), f32)> {
+    let digits = |n: i32| n.checked_ilog10().unwrap_or(0) as usize + 1;
+    let width = label_width(digits(r.width()) + 3 + digits(r.height()));
+    let scale = scale_of(m);
+    let size = ((width * scale).round() as i32, (LABEL_H * scale).round() as i32);
+    let at = rf_win::snip::model::label_place(r, size, limit);
+    m.rect.contains(at.0, at.1).then_some((at, width))
+}
+
+/// Remember both the arrival and the departure of a highlight so a vacated monitor dims again.
+pub fn visible_target(m: &Monitor, target: Option<Rect>, limit: &Rect) -> Option<Rect> {
+    target.filter(|r| !m.rect.intersect(r).is_empty() || label_on(m, *r, limit).is_some())
+}
+
 // ---------------------------------------------------------------- the notice
 
 /// What became of one snip.
@@ -282,6 +298,25 @@ mod tests {
 
     fn mon(l: i32, t: i32, r: i32, b: i32, scale: f32) -> Monitor {
         Monitor { rect: Rect::new(l, t, r, b), scale }
+    }
+
+    #[test]
+    fn only_redraw_the_monitors_with_an_outline_or_a_label() {
+        let left = mon(-1280, 0, 0, 1024, 1.25);
+        let right = mon(0, 0, 1920, 1080, 1.0);
+        let below = mon(0, 1080, 1920, 2160, 1.5);
+        let limit = Rect::new(-1280, 0, 1920, 2160);
+        let one = Rect::new(120, 20, 270, 110);
+        assert_eq!(visible_target(&left, Some(one), &limit), None);
+        assert_eq!(visible_target(&right, Some(one), &limit), Some(one));
+        let both = Rect::new(-80, 5, 450, 85);
+        for m in [left, right] {
+            assert_eq!(visible_target(&m, Some(both), &limit), Some(both));
+        }
+        let edge = Rect::new(300, 100, 1300, 1080);
+        assert_eq!(visible_target(&below, Some(edge), &limit), Some(edge));
+        assert_eq!(label_on(&below, edge, &limit), Some(((300, 1088), label_width(size_text(1000, 980).chars().count()))));
+        assert_eq!(visible_target(&below, None, &limit), None);
     }
 
     #[test]

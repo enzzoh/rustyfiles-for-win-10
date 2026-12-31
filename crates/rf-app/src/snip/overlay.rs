@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gpui::*;
 use rf_core::desktop::geom::Rect;
-use rf_win::snip::geom::{self, Pt};
+use rf_win::snip::geom::{self, Monitor};
 use rf_win::snip::model::{self, Outcome};
 
 use super::{State, plan};
@@ -21,16 +21,24 @@ pub struct OverlayView {
     ix: usize,
     state: Entity<State>,
     image: Arc<RenderImage>,
-    /// The last pointer position handed to the model (device px): a move of less than a pixel is not news.
-    last: Option<Pt>,
+    accent: Hsla,
     _sub: Subscription,
 }
 
 impl OverlayView {
     pub fn new(ix: usize, state: Entity<State>, image: Arc<RenderImage>, cx: &mut Context<Self>) -> Self {
-        // every overlay redraws when the model changes (a drag that began on another monitor shows here too)
-        let sub = cx.observe(&state, |_, _, cx| cx.notify());
-        OverlayView { ix, state, image, last: None, _sub: sub }
+        let m = state.read(cx).model.monitors()[ix];
+        let mut shown = (model::Mode::Region, None);
+        let sub = cx.observe(&state, move |_, state, cx| {
+            let model = &state.read(cx).model;
+            let next = (model.mode(), plan::visible_target(&m, model.highlight(), &model.limit()));
+            if next != shown {
+                shown = next;
+                cx.notify();
+            }
+        });
+        let accent = rgb(rf_win::accent::color()).into();
+        OverlayView { ix, state, image, accent, _sub: sub }
     }
 
     /// The window is going: its picture leaves the toolkit's atlas now (a screen is tens of megabytes).
@@ -38,50 +46,14 @@ impl OverlayView {
         let _ = window.drop_image(self.image.clone());
     }
 
-    fn to_screen(&self, pos: Point<Pixels>, cx: &App) -> Pt {
-        let m = self.state.read(cx).model.monitors()[self.ix];
-        geom::to_screen(&m, (f32::from(pos.x), f32::from(pos.y)))
-    }
-
-    fn moved(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let p = self.to_screen(pos, cx);
-        if self.last == Some(p) {
-            return;
-        }
-        self.last = Some(p);
-        self.state.update(cx, |s, cx| {
-            // (the cross is the system's pointer: a move that changes no rectangle has nothing to draw)
-            let before = s.model.highlight();
-            s.model.pointer_moved(p);
-            if s.model.highlight() != before {
-                cx.notify();
-            }
-        });
-    }
-
     fn pressed(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let p = self.to_screen(pos, cx);
-        self.last = Some(p);
+        let m = self.state.read(cx).model.monitors()[self.ix];
+        let p = geom::to_screen(&m, (pos.x.into(), pos.y.into()));
         self.state.update(cx, |s, cx| {
+            s.drag_foreground = rf_win::snip::place::foreground();
             s.model.press(p);
             cx.notify();
         });
-    }
-
-    fn released(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let p = self.to_screen(pos, cx);
-        self.last = Some(p);
-        let outcome = self.state.update(cx, |s, cx| {
-            let o = s.model.release(p);
-            cx.notify();
-            o
-        });
-        // (windows are closed from outside the handler of one of their own events)
-        match outcome {
-            Outcome::Take(region) => cx.defer(move |cx| super::take(region, cx)),
-            Outcome::Cancel => cx.defer(super::cancel),
-            Outcome::Pending => {}
-        }
     }
 
     fn cancelled(&mut self, cx: &mut Context<Self>) {
@@ -92,9 +64,56 @@ impl OverlayView {
     }
 }
 
-/// The accent as a toolkit colour.
-fn accent() -> Hsla {
-    rgb(rf_win::accent::color()).into()
+/// The original window can keep capture outside its bounds. Listen during the capture phase,
+/// including on the toolbar when Windows sends it part of an existing drag.
+pub(super) fn pointer_events(state: Entity<State>, surface: Monitor, toolbar: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let moves = state.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let model = &moves.read(cx).model;
+                if toolbar && !model.dragging() {
+                    return;
+                }
+                if model.dragging() && ev.pressed_button != Some(MouseButton::Left) && !rf_win::snip::place::primary_down() {
+                    return;
+                }
+                let p = geom::to_screen(&surface, (ev.position.x.into(), ev.position.y.into()));
+                if model.pointer() != Some(p) {
+                    moves.update(cx, |s, cx| {
+                        let before = s.model.highlight();
+                        s.model.pointer_moved(p);
+                        if s.model.highlight() != before {
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture || ev.button != MouseButton::Left || (toolbar && !state.read(cx).model.dragging()) {
+                    return;
+                }
+                let p = geom::to_screen(&surface, (ev.position.x.into(), ev.position.y.into()));
+                let outcome = state.update(cx, |s, cx| {
+                    let outcome = s.model.release(p);
+                    // A successful release closes the windows. Repainting the empty selection first flashes a dim frame.
+                    if outcome == Outcome::Pending {
+                        cx.notify();
+                    }
+                    outcome
+                });
+                if let Outcome::Take(region) = outcome {
+                    cx.defer(move |cx| super::take(region, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 impl Render for OverlayView {
@@ -122,16 +141,13 @@ impl Render for OverlayView {
         }
         if let Some((x, y, hw, hh)) = hole.and_then(|r| plan::clip_to(r, w, h)) {
             // the outline: thicker in the window mode (it points at a thing) than around a region
-            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent());
+            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(self.accent);
             root = root.child(if mode == model::Mode::Window { outline.border_4() } else { outline.border_1() });
         }
         if let Some(r) = target {
             // the label goes to the overlay that holds its corner
-            let text = plan::size_text(r.width(), r.height());
-            let lw = (plan::label_width(text.chars().count()) * m.scale).round() as i32;
-            let lh = (plan::LABEL_H * m.scale).round() as i32;
-            let at = model::label_place(r, (lw, lh), &limit);
-            if self.state.read(cx).model.monitors().get(self.ix).is_some_and(|mm| mm.rect.contains(at.0, at.1)) {
+            if let Some((at, width)) = plan::label_on(&m, r, &limit) {
+                let text = plan::size_text(r.width(), r.height());
                 let (lx, ly, ..) = geom::to_local(&m, Rect::new(at.0, at.1, at.0 + 1, at.1 + 1));
                 root = root.child(
                     div()
@@ -139,7 +155,7 @@ impl Render for OverlayView {
                         .left(px(lx))
                         .top(px(ly))
                         .h(px(plan::LABEL_H))
-                        .w(px(plan::label_width(text.chars().count())))
+                        .w(px(width))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -151,7 +167,7 @@ impl Render for OverlayView {
                 );
             }
         }
-        root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.moved(ev.position, cx)))
+        root.child(pointer_events(self.state.clone(), m, false))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -159,8 +175,5 @@ impl Render for OverlayView {
                 }),
             )
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| this.cancelled(cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.released(ev.position, cx)))
-            // (a drag is delivered to the window it began in, also when the button comes up beyond its edge)
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.released(ev.position, cx)))
     }
 }

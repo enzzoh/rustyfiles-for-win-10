@@ -314,6 +314,14 @@ pub fn escape_down() -> bool {
     state as u16 & 0x8000 != 0
 }
 
+/// GetAsyncKeyState reads physical buttons, including when Windows has swapped them.
+pub fn primary_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let key = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+}
+
 /// Where the window is now (outer rectangle), for the check that it came out where it was placed.
 pub fn rect_of(hwnd: isize) -> Option<Rect> {
     let mut r = windows::Win32::Foundation::RECT::default();

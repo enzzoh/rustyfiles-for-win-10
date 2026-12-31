@@ -42,12 +42,14 @@ pub struct Model {
     pointer: Option<Pt>,
     /// Where the button went down in the region mode.
     drag_from: Option<Pt>,
+    /// One poll saw the button up. Give the queued release its own, exact coordinates first.
+    saw_up: bool,
 }
 
 impl Model {
     pub fn new(monitors: Vec<Monitor>, windows: Vec<Win>) -> Model {
         let limit = geom::virtual_screen(&monitors);
-        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None }
+        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None, saw_up: false }
     }
 
     pub fn mode(&self) -> Mode {
@@ -74,6 +76,7 @@ impl Model {
 
     pub fn pointer_moved(&mut self, p: Pt) {
         self.pointer = Some(p);
+        self.saw_up = false;
     }
 
     /// The left button went down at `p`.
@@ -81,7 +84,17 @@ impl Model {
         self.pointer = Some(p);
         if self.mode == Mode::Region {
             self.drag_from = Some(p);
+            self.saw_up = false;
         }
+    }
+
+    /// Capture can change hands over another window. If the release never reaches us, finish at the
+    /// last point of the drag. Using the live cursor here would include motion after the button came up.
+    pub fn recover_release(&mut self, down: bool) -> Option<Outcome> {
+        self.drag_from?;
+        let confirmed = self.saw_up && !down;
+        self.saw_up = !down;
+        if confirmed { Some(self.release(self.pointer?)) } else { None }
     }
 
     /// The left button came up at `p`: a finished drag, or a click.
@@ -170,6 +183,49 @@ mod tests {
 
     fn model() -> Model {
         Model::new(monitors(), windows())
+    }
+
+    #[test]
+    fn missing_release_uses_the_last_drag_point_just_once() {
+        let mut m = model();
+        m.press((200, 100));
+        m.pointer_moved((-120, 80));
+        assert_eq!(m.recover_release(false), None);
+        assert_eq!(m.recover_release(false), Some(Outcome::Take(Rect::new(-120, 80, 200, 100))));
+        assert!(!m.dragging());
+        assert_eq!(m.recover_release(false), None);
+        assert_eq!(m.release((-220, 60)), Outcome::Pending);
+    }
+
+    #[test]
+    fn real_release_wins_and_a_single_up_sample_does_not_end_the_drag() {
+        let mut m = model();
+        m.press((10, 20));
+        m.pointer_moved((80, 95));
+        assert_eq!(m.recover_release(false), None);
+        assert_eq!(m.recover_release(true), None);
+        assert_eq!(m.recover_release(false), None);
+        m.pointer_moved((87, 108));
+        assert_eq!(m.recover_release(false), None);
+        assert_eq!(m.release((110, 150)), Outcome::Take(Rect::new(10, 20, 110, 150)));
+        assert_eq!(m.recover_release(false), None);
+    }
+
+    #[test]
+    fn recovery_does_not_take_clicks_cancelled_drags_or_other_modes() {
+        let mut m = model();
+        m.press((1, 2));
+        assert_eq!(m.recover_release(false), None);
+        assert_eq!(m.recover_release(false), Some(Outcome::Pending));
+        assert!(!m.dragging());
+        m.press((10, 20));
+        assert_eq!(m.recover_release(false), None);
+        m.cancel();
+        assert_eq!(m.recover_release(false), None);
+        m.press((20, 40));
+        assert_eq!(m.recover_release(false), None);
+        m.set_mode(Mode::Screen);
+        assert_eq!(m.recover_release(false), None);
     }
 
     #[test]

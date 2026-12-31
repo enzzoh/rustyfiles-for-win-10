@@ -12,7 +12,7 @@
 //!
 //! WHAT RUNS WHEN. Nothing exists until a snip is asked for: no thread, no hook, no window, no memory. A snip is: one thread takes the
 //! picture of every monitor (`BitBlt`, tens of milliseconds) and ends; the pictures live inside the textures the overlays draw (once:
-//! the cut reads the same bytes); a timer of 30 ms looks at the Escape key while the overlay is up; on release the windows close and
+//! the cut reads the same bytes); a 30 ms timer checks Escape and missed mouse releases; on release the windows close and
 //! a thread cuts, encodes, copies and (with the setting) saves; the notice stays six seconds. Then nothing is left.
 //!
 //! NOTHING TAKES THE FOREGROUND. Every window here is `WS_EX_NOACTIVATE` and answers a click's activation with `MA_NOACTIVATE` itself
@@ -54,7 +54,7 @@ use rf_win::desktop::monitors::MonitorInfo;
 use rf_win::snip::capture::Captured;
 use rf_win::snip::escape::EscapeGrab;
 use rf_win::snip::geom::Monitor;
-use rf_win::snip::model::Model;
+use rf_win::snip::model::{Model, Outcome as Selection};
 
 use crate::settings::Settings;
 use crate::t;
@@ -81,6 +81,8 @@ static STANDALONE: AtomicBool = AtomicBool::new(false);
 /// What the overlay's windows share: the model (the mode, the drag, the highlight) and the pictures.
 pub struct State {
     pub model: Model,
+    /// A missed release after Alt+Tab must not copy a stale selection into the new app.
+    drag_foreground: isize,
     /// One per monitor, in the model's order.
     pub sources: Vec<Source>,
 }
@@ -381,7 +383,7 @@ fn begin(captured: Captured, cx: &mut App) {
     let infos = rf_win::desktop::monitors::list();
     let pointer = rf_win::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
-    let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), sources: sources.clone() });
+    let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), drag_foreground: 0, sources: sources.clone() });
 
     let mut overlays = Vec::new();
     let mut placed: Vec<(isize, Rect)> = Vec::new();
@@ -410,7 +412,8 @@ fn begin(captured: Captured, cx: &mut App) {
     let toolbar_hwnd_and_handle = {
         let opts = hidden_popup(bx, by, bw, bh, display_of(&monitors[on], &infos, cx), WindowBackgroundAppearance::Transparent);
         let st = state.clone();
-        match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| ToolbarView::new(st, window, cx))) {
+        let surface = Monitor { rect: bar, scale: monitors[on].scale };
+        match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| ToolbarView::new(st, surface, window, cx))) {
             Ok(h) => h.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok().map(|hwnd| (hwnd, h)),
             Err(e) => {
                 log::warn!("snip: the toolbar could not be made: {e:#}");
@@ -443,10 +446,6 @@ fn begin(captured: Captured, cx: &mut App) {
                 if !cx.has_global::<Session>() {
                     return false;
                 }
-                // (a game can catch the pointer once more before it has noticed that it is no longer in front)
-                if game.is_some() {
-                    rf_win::snip::place::free_pointer();
-                }
                 let pressed = if rf_win::snip::escape::active() { rf_win::snip::escape::take_pressed() } else { watch.feed(rf_win::snip::place::escape_down()) };
                 if pressed {
                     cancel(cx);
@@ -455,11 +454,39 @@ fn begin(captured: Captured, cx: &mut App) {
                 // nothing else ends an overlay nobody is looking at
                 let fg = rf_win::snip::place::foreground();
                 let ours = fg != 0 && rf_win::snip::place::is_ours(fg);
-                let dragging = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).model.dragging());
+                let state = &cx.global::<Session>().state;
+                let dragging = state.read(cx).model.dragging();
                 if let Some(why) = guard.check_drag(started.elapsed().as_millis() as u64, fg, ours, dragging, rf_win::snip::place::screen_signature()) {
                     log::info!("snip: ended by the watch: {why:?}");
                     cancel(cx);
                     return false;
+                }
+                // A game can catch the pointer again until it notices the toolbar took focus.
+                if game.is_some() && (ours || game == Some(fg)) && rf_win::cursor_blur::pointer_held() {
+                    rf_win::snip::place::free_pointer();
+                }
+                if dragging {
+                    let down = rf_win::snip::place::primary_down();
+                    if !down && rf_win::snip::place::cursor().is_none() {
+                        cancel(cx);
+                        return false;
+                    }
+                    let state = state.clone();
+                    let recovered = state.update(cx, |s, cx| {
+                        let result = s.model.recover_release(down);
+                        if result == Some(Selection::Pending) {
+                            cx.notify();
+                        }
+                        result
+                    });
+                    if let Some(Selection::Take(region)) = recovered {
+                        if ours || (fg != 0 && fg == state.read(cx).drag_foreground) {
+                            take(region, cx);
+                        } else {
+                            cancel(cx);
+                        }
+                        return false;
+                    }
                 }
                 true
             });
